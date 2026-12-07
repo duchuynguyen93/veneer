@@ -6919,6 +6919,8 @@ name = "veneer-core"
 version = "0.1.0"
 dependencies = [
  "dirs 6.0.0",
+ "futures-channel",
+ "futures-executor",
  "image",
  "serde",
  "serde_json",
@@ -6928,8 +6930,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "veneer-probe"
+version = "0.1.0"
+dependencies = [
+ "veneer-core",
+ "veneer-win",
+]
+
+[[package]]
 name = "veneer-win"
 version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "veneer-core",
+ "windows 0.62.2",
+ "windows-registry 0.6.1",
+]
 
 [[package]]
 name = "version_check"

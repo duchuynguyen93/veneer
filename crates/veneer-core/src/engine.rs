@@ -708,10 +708,22 @@ mod tests {
             .map(|(k, v)| (k, Captured::Value(v.normalized())))
             .collect();
         assert_eq!(backend.state().settings, expect);
-        // The Windows wallpaper does not exist on the test machine: kept, reported as skipped.
-        assert!(report.items.iter().any(|i| i.item == crate::ApplyItemKind::Wallpaper
-            && matches!(&i.outcome, Outcome::Skipped(r) if r.key == Reason::WALLPAPER_MISSING)));
-        assert_eq!(backend.state().wallpaper, original.wallpaper);
+        // The stock Windows wallpaper exists on Windows machines and not elsewhere: applied
+        // when present, otherwise kept and reported as skipped.
+        let default_wp = match SystemLook::windows_default().wallpaper {
+            WallpaperSpec::File { path } => PathBuf::from(path),
+            _ => unreachable!("the Windows default wallpaper is a file"),
+        };
+        if default_wp.is_file() {
+            assert_eq!(item(&report, ApplyItemKind::Wallpaper), &Outcome::Ok);
+            assert_ne!(backend.state().wallpaper, original.wallpaper);
+        } else {
+            assert!(skipped_with(
+                item(&report, ApplyItemKind::Wallpaper),
+                Reason::WALLPAPER_MISSING
+            ));
+            assert_eq!(backend.state().wallpaper, original.wallpaper);
+        }
 
         restore_original(&mut backend, &store).unwrap().unwrap();
         assert_eq!(backend.state(), &original);
