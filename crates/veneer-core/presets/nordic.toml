@@ -1,0 +1,34 @@
+id = "nordic"
+name = "Nordic"
+tagline = "The Nord palette under a pale aurora"
+
+[look]
+apps_mode = "dark"
+system_mode = "dark"
+accent = "#88C0D0"
+accent_on_taskbar = false
+accent_on_title_bars = false
+transparency = true
+animations = true
+taskbar_align = "center"
+taskbar_autohide = false
+search = "icon"
+show_task_view = true
+show_widgets = false
+
+[look.wallpaper]
+kind = "aurora"
+base_top = "#2E3440"
+base_bottom = "#3B4252"
+bands = ["#A3BE8C", "#88C0D0"]
+seed = 11
+
+[tweaks]
+corner_radius = 10.0
+shadow = 0.3
+blur = 0.4
+opacity = 0.85
+glow = 0.0
+
+[shell]
+widgets = ["clock", "calendar"]

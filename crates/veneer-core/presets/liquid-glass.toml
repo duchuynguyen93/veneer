@@ -1,0 +1,32 @@
+id = "liquid-glass"
+name = "Liquid Glass"
+tagline = "Frosted, translucent and fluid"
+
+[look]
+apps_mode = "dark"
+system_mode = "dark"
+accent = "#7FD3FF"
+accent_on_taskbar = false
+accent_on_title_bars = false
+transparency = true
+animations = true
+taskbar_align = "center"
+taskbar_autohide = false
+search = "icon"
+show_task_view = true
+show_widgets = false
+
+[look.wallpaper]
+kind = "mesh"
+colors = ["#0B132B", "#1C7C8C", "#7FD3FF", "#6D28D9"]
+seed = 21
+
+[tweaks]
+corner_radius = 22.0
+shadow = 0.3
+blur = 1.0
+opacity = 0.55
+glow = 0.0
+
+[shell]
+widgets = ["clock", "now-playing"]

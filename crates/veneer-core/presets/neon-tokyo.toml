@@ -1,0 +1,41 @@
+id = "neon-tokyo"
+name = "Neon Tokyo"
+tagline = "Synthwave sunset with a neon-pink glow"
+
+[look]
+apps_mode = "dark"
+system_mode = "dark"
+accent = "#FF00A0"
+accent_on_taskbar = true
+accent_on_title_bars = false
+transparency = true
+animations = true
+taskbar_align = "center"
+taskbar_autohide = false
+search = "icon"
+show_task_view = true
+show_widgets = false
+
+[look.wallpaper]
+kind = "synthwave"
+sky_top = "#0B0221"
+sky_bottom = "#2D0B59"
+sun_top = "#FFB000"
+sun_bottom = "#FF00A0"
+grid = "#00F0FF"
+
+[tweaks]
+corner_radius = 6.0
+shadow = 0.3
+blur = 0.4
+opacity = 0.85
+glow = 1.0
+
+[shell]
+widgets = ["system-stats", "now-playing"]
+
+[shell.bar]
+edge = "top"
+thickness = 32.0
+length = 1.0
+use_veneer_bar = true

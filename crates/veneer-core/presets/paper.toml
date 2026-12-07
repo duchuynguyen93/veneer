@@ -1,0 +1,32 @@
+id = "paper"
+name = "Paper"
+tagline = "Plain paper tones for long reading sessions"
+
+[look]
+apps_mode = "light"
+system_mode = "light"
+accent = "#333333"
+accent_on_taskbar = false
+accent_on_title_bars = false
+transparency = false
+animations = false
+taskbar_align = "center"
+taskbar_autohide = false
+search = "icon"
+show_task_view = true
+show_widgets = false
+
+[look.wallpaper]
+kind = "solid"
+color = "#F4F1EA"
+grain = 0.06
+
+[tweaks]
+corner_radius = 2.0
+shadow = 0.0
+blur = 0.4
+opacity = 0.85
+glow = 0.0
+
+[shell]
+widgets = ["calendar"]

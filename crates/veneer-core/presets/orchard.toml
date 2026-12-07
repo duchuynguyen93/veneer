@@ -1,0 +1,42 @@
+id = "orchard"
+name = "Orchard"
+tagline = "Bright, airy and rounded, in the spirit of macOS"
+
+[look]
+apps_mode = "light"
+system_mode = "light"
+accent = "#0A84FF"
+accent_on_taskbar = false
+accent_on_title_bars = false
+transparency = true
+animations = true
+taskbar_align = "center"
+taskbar_autohide = true
+search = "hidden"
+show_task_view = false
+show_widgets = false
+
+[look.wallpaper]
+kind = "mesh"
+colors = ["#5AA9FF", "#A78BFA", "#FDBA8C", "#F9A8D4"]
+seed = 7
+
+[tweaks]
+corner_radius = 14.0
+shadow = 0.5
+blur = 0.6
+opacity = 0.85
+glow = 0.0
+
+[shell]
+widgets = ["clock"]
+
+[shell.bar]
+edge = "bottom"
+thickness = 64.0
+length = 0.5
+floating = true
+margin = 8.0
+align = "center"
+icon_size = 40.0
+use_veneer_bar = true

@@ -1,0 +1,35 @@
+id = "retro-95"
+name = "Retro 95"
+tagline = "Flat teal desktop, hard edges, navy title bars"
+
+[look]
+apps_mode = "light"
+system_mode = "light"
+accent = "#000080"
+accent_on_taskbar = false
+accent_on_title_bars = true
+transparency = false
+animations = false
+taskbar_align = "left"
+taskbar_autohide = false
+search = "icon"
+show_task_view = true
+show_widgets = false
+
+[look.wallpaper]
+kind = "solid"
+color = "#008080"
+grain = 0.0
+
+[tweaks]
+corner_radius = 0.0
+shadow = 0.6
+blur = 0.0
+opacity = 0.85
+glow = 0.0
+
+[shell]
+widgets = ["clock"]
+
+[shell.bar]
+align = "start"

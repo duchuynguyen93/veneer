@@ -1,0 +1,577 @@
+//! Right-hand inspector: tabs with grouped cards, and the fixed footer.
+
+use gpui_kit::component::slider::Slider;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use veneer_core::{BarAlign, BarEdge, Preset, Rgb, SearchMode};
+
+use super::widgets::{ClickHandler, Segment, card, hairline, icon, segmented, tip};
+use crate::app::{Knob, Tab, VeneerApp};
+use crate::theme;
+
+pub const INSPECTOR_W: f32 = 380.0;
+
+const SWATCHES: [u32; 10] = [
+    0x0A84FF, 0xFF2D55, 0x7FD3FF, 0x6B7B6E, 0xFF9F0A, 0x30D158, 0xBF5AF2, 0xFF00A0, 0x88C0D0,
+    0xFFD60A,
+];
+
+impl VeneerApp {
+    fn slider_row(&self, knob: Knob, p: &Preset) -> Div {
+        let state = &self
+            .sliders
+            .iter()
+            .find(|(k, _)| *k == knob)
+            .expect("slider")
+            .1;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .py(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_baseline()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(theme::color(theme::TEXT))
+                            .child(self.tr(knob.name_key())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::color(theme::TEXT_2))
+                            .child(knob.label(knob.get(p))),
+                    ),
+            )
+            .child(Slider::new(state))
+    }
+
+    fn switch_row(
+        &self,
+        id: &'static str,
+        label: &str,
+        checked: bool,
+        accent: Hsla,
+        cx: &mut Context<Self>,
+        set: fn(&mut Preset, bool),
+    ) -> Div {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .min_h(px(36.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(13.))
+                    .text_color(theme::color(theme::TEXT))
+                    .child(label.to_string()),
+            )
+            .child(
+                Switch::new(id)
+                    .checked(checked)
+                    .color(accent)
+                    .on_change(cx.listener(move |this, v: &bool, _, cx| {
+                        let v = *v;
+                        this.edit_preset(true, cx, |p| set(p, v));
+                    })),
+            )
+    }
+
+    /// Label above a segmented control (long Vietnamese labels need the room).
+    fn choice_row<T: Copy + PartialEq + 'static>(
+        &self,
+        id: &'static str,
+        label: &str,
+        current: T,
+        options: &[(T, &str)],
+        cx: &mut Context<Self>,
+        set: fn(&mut Preset, T),
+    ) -> Div {
+        let segments = options
+            .iter()
+            .map(|(value, name)| {
+                let value = *value;
+                let handler: ClickHandler =
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.edit_preset(true, cx, |p| set(p, value))
+                    }));
+                Segment {
+                    label: self.tr(name).into(),
+                    selected: value == current,
+                    on_click: handler,
+                }
+            })
+            .collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .py(px(6.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(theme::color(theme::TEXT))
+                    .child(label.to_string()),
+            )
+            .child(segmented(id, segments, 32., true))
+    }
+
+    fn note(&self, key: &str) -> Div {
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .gap(px(8.))
+            .px(px(4.))
+            .child(icon("info", 14., theme::color(theme::TEXT_3)).mt(px(1.)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(12.))
+                    .text_color(theme::color(theme::TEXT_3))
+                    .child(self.tr(key)),
+            )
+    }
+
+    fn render_accent_card(&self, p: &Preset, cx: &mut Context<Self>) -> Div {
+        let base_accent = self.presets[self.selected].look.accent;
+        let dot = |ix: usize, c: Rgb, dashed: bool, cx: &mut Context<Self>| {
+            let on = c == p.look.accent;
+            div()
+                .id(("swatch", ix))
+                .size(px(30.))
+                .p(px(2.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_2()
+                .border_color(if on {
+                    theme::color(theme::TEXT)
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.edit_preset(true, cx, |p| p.look.accent = c)
+                }))
+                .child(
+                    div()
+                        .size(px(22.))
+                        .rounded_full()
+                        .bg(theme::rgb_to_hsla(c))
+                        .when(dashed, |d| {
+                            d.border_1()
+                                .border_dashed()
+                                .border_color(theme::color(theme::TEXT_2))
+                        }),
+                )
+        };
+        let mut dots: Vec<_> = SWATCHES
+            .iter()
+            .enumerate()
+            .map(|(i, hex)| {
+                dot(
+                    i,
+                    Rgb((hex >> 16) as u8, (hex >> 8) as u8, *hex as u8),
+                    false,
+                    cx,
+                )
+            })
+            .collect();
+        dots.push(dot(SWATCHES.len(), base_accent, true, cx));
+        card(&self.tr("card.accent")).child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(4.))
+                .children(dots),
+        )
+    }
+
+    fn edge_picker(&self, current: BarEdge, accent: Hsla, cx: &mut Context<Self>) -> Div {
+        let (w, h, hit) = (120.0, 72.0, 20.0);
+        let line = |edge: BarEdge, id: &'static str, cx: &mut Context<Self>| {
+            let on = edge == current;
+            let thick = if on { 6.0 } else { 4.0 };
+            let vertical = edge.is_vertical();
+            let mut hit_area = div()
+                .id(id)
+                .group(id)
+                .absolute()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer();
+            hit_area = match edge {
+                BarEdge::Top => hit_area.top_0().left(px(hit)).right(px(hit)).h(px(hit)),
+                BarEdge::Bottom => hit_area.bottom_0().left(px(hit)).right(px(hit)).h(px(hit)),
+                BarEdge::Left => hit_area.left_0().top(px(hit)).bottom(px(hit)).w(px(hit)),
+                BarEdge::Right => hit_area.right_0().top(px(hit)).bottom(px(hit)).w(px(hit)),
+            };
+            let mut bar = div().rounded_full().bg(if on {
+                accent
+            } else {
+                theme::color(theme::BORDER_STRONG)
+            });
+            bar = if vertical {
+                bar.w(px(thick)).h_full()
+            } else {
+                bar.h(px(thick)).w_full()
+            };
+            if !on {
+                bar = bar.group_hover(id, |s| s.bg(theme::color(theme::TEXT_3)));
+            }
+            hit_area
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.edit_preset(true, cx, |p| p.shell.bar.edge = edge)
+                }))
+                .child(bar)
+        };
+        div()
+            .relative()
+            .w(px(w))
+            .h(px(h))
+            .rounded(px(6.))
+            .bg(theme::color(theme::STAGE))
+            .child(line(BarEdge::Top, "edge-top", cx))
+            .child(line(BarEdge::Bottom, "edge-bottom", cx))
+            .child(line(BarEdge::Left, "edge-left", cx))
+            .child(line(BarEdge::Right, "edge-right", cx))
+    }
+
+    fn tab_look(&self, p: &Preset, cx: &mut Context<Self>) -> Vec<Div> {
+        vec![
+            self.render_accent_card(p, cx),
+            card(&self.tr("card.shape"))
+                .child(self.slider_row(Knob::Radius, p))
+                .child(self.slider_row(Knob::Shadow, p)),
+            card(&self.tr("card.material"))
+                .child(self.slider_row(Knob::Blur, p))
+                .child(self.slider_row(Knob::Opacity, p))
+                .child(self.slider_row(Knob::Glow, p)),
+            self.note("ui.note_engine"),
+        ]
+    }
+
+    fn tab_taskbar(&self, p: &Preset, accent: Hsla, cx: &mut Context<Self>) -> Vec<Div> {
+        let bar = p.shell.bar;
+        let align = self.choice_row(
+            "bar-align",
+            &self.tr("choice.align"),
+            bar.align,
+            &[
+                (BarAlign::Start, "opt.start"),
+                (BarAlign::Center, "opt.center"),
+                (BarAlign::End, "opt.end"),
+            ],
+            cx,
+            |p, v| p.shell.bar.align = v,
+        );
+        let search = self.choice_row(
+            "search",
+            &self.tr("choice.search"),
+            p.look.search,
+            &[
+                (SearchMode::Hidden, "opt.hidden"),
+                (SearchMode::Icon, "opt.icon"),
+                (SearchMode::Box, "opt.box"),
+            ],
+            cx,
+            |p, v| p.look.search = v,
+        );
+        vec![
+            card(&self.tr("card.position"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(16.))
+                        .pb(px(8.))
+                        .child(self.edge_picker(bar.edge, accent, cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(12.))
+                                .text_color(theme::color(theme::TEXT_2))
+                                .child(self.tr("ui.edge_hint")),
+                        ),
+                )
+                .child(align),
+            card(&self.tr("card.size"))
+                .child(self.slider_row(Knob::Thickness, p))
+                .child(self.slider_row(Knob::Length, p))
+                .child(self.slider_row(Knob::IconSize, p))
+                .child(self.slider_row(Knob::Margin, p)),
+            card(&self.tr("card.behavior"))
+                .child(self.switch_row(
+                    "floating",
+                    &self.tr("sw.floating"),
+                    bar.floating,
+                    accent,
+                    cx,
+                    |p, v| p.shell.bar.floating = v,
+                ))
+                .child(hairline())
+                .child(self.switch_row(
+                    "veneer-bar",
+                    &self.tr("sw.veneer_bar"),
+                    bar.use_veneer_bar,
+                    accent,
+                    cx,
+                    |p, v| p.shell.bar.use_veneer_bar = v,
+                ))
+                .child(hairline())
+                .child(self.switch_row(
+                    "autohide",
+                    &self.tr("sw.autohide"),
+                    p.look.taskbar_autohide,
+                    accent,
+                    cx,
+                    |p, v| p.look.taskbar_autohide = v,
+                ))
+                .child(hairline())
+                .child(search)
+                .child(hairline())
+                .child(self.switch_row(
+                    "taskview",
+                    &self.tr("sw.taskview"),
+                    p.look.show_task_view,
+                    accent,
+                    cx,
+                    |p, v| p.look.show_task_view = v,
+                ))
+                .child(hairline())
+                .child(self.switch_row(
+                    "widgets",
+                    &self.tr("sw.widgets"),
+                    p.look.show_widgets,
+                    accent,
+                    cx,
+                    |p, v| p.look.show_widgets = v,
+                )),
+            self.note("ui.note_taskbar"),
+        ]
+    }
+
+    fn tab_system(&self, p: &Preset, accent: Hsla, cx: &mut Context<Self>) -> Vec<Div> {
+        let look = &p.look;
+        let dark = look.apps_mode == veneer_core::ThemeMode::Dark;
+        vec![
+            card(&self.tr("card.appearance"))
+                .child(
+                    self.switch_row("dark", &self.tr("sw.dark"), dark, accent, cx, |p, v| {
+                        let m = if v {
+                            veneer_core::ThemeMode::Dark
+                        } else {
+                            veneer_core::ThemeMode::Light
+                        };
+                        p.look.apps_mode = m;
+                        p.look.system_mode = m;
+                    }),
+                )
+                .child(hairline())
+                .child(self.switch_row(
+                    "transparency",
+                    &self.tr("sw.transparency"),
+                    look.transparency,
+                    accent,
+                    cx,
+                    |p, v| p.look.transparency = v,
+                ))
+                .child(hairline())
+                .child(self.switch_row(
+                    "animations",
+                    &self.tr("sw.animations"),
+                    look.animations,
+                    accent,
+                    cx,
+                    |p, v| p.look.animations = v,
+                )),
+            card(&self.tr("card.accent_placement"))
+                .child(self.switch_row(
+                    "acc-taskbar",
+                    &self.tr("sw.acc_taskbar"),
+                    look.accent_on_taskbar,
+                    accent,
+                    cx,
+                    |p, v| p.look.accent_on_taskbar = v,
+                ))
+                .child(hairline())
+                .child(self.switch_row(
+                    "acc-title",
+                    &self.tr("sw.acc_title"),
+                    look.accent_on_title_bars,
+                    accent,
+                    cx,
+                    |p, v| p.look.accent_on_title_bars = v,
+                )),
+            div().flex().flex_row().child(
+                div()
+                    .id("reset-preset")
+                    .h(px(32.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_size(px(13.))
+                    .text_color(theme::color(theme::TEXT_2))
+                    .hover(|s| {
+                        s.bg(theme::color(theme::SURFACE_2))
+                            .text_color(theme::color(theme::TEXT))
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.reset_to_preset(window, cx)))
+                    .child(icon("rotate-ccw", 14., theme::color(theme::TEXT_3)))
+                    .child(self.tr("ui.reset_preset")),
+            ),
+        ]
+    }
+
+    fn footer_button(
+        &self,
+        id: &'static str,
+        glyph: &str,
+        label: String,
+        on_click: ClickHandler,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .flex_1()
+            .min_w_0()
+            .h(px(36.))
+            .px(px(10.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .rounded(px(10.))
+            .bg(theme::color(theme::SURFACE_2))
+            .border_1()
+            .border_color(theme::color(theme::SURFACE_2))
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::color(theme::SURFACE_3)))
+            .on_click(on_click)
+            .child(icon(glyph, 14., theme::color(theme::TEXT_3)))
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(13.))
+                    .text_color(theme::color(theme::TEXT))
+                    .child(label),
+            )
+    }
+
+    pub(super) fn render_inspector(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.effective(self.selected);
+        let accent = theme::ui_accent_color(p.look.accent);
+
+        let tabs = [
+            (Tab::Look, "ui.tab.look"),
+            (Tab::Taskbar, "ui.tab.taskbar"),
+            (Tab::System, "ui.tab.system"),
+        ]
+        .into_iter()
+        .map(|(tab, key)| {
+            let handler: ClickHandler =
+                Box::new(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)));
+            Segment {
+                label: self.tr(key).into(),
+                selected: self.tab == tab,
+                on_click: handler,
+            }
+        })
+        .collect();
+
+        let body = match self.tab {
+            Tab::Look => self.tab_look(&p, cx),
+            Tab::Taskbar => self.tab_taskbar(&p, accent, cx),
+            Tab::System => self.tab_system(&p, accent, cx),
+        };
+
+        let restore_label = self.tr("ui.restore");
+        let restore_color = if self.has_snapshot {
+            theme::TEXT
+        } else {
+            theme::TEXT_3
+        };
+        let mut restore = self.footer_button(
+            "restore",
+            "rotate-ccw",
+            restore_label,
+            Box::new(cx.listener(|this, _, _, cx| this.restore(cx))),
+        );
+        restore = restore.text_color(theme::color(restore_color));
+        if !self.has_snapshot {
+            restore = restore.tooltip(tip(self.tr("ui.restore_tip")));
+        }
+        let mut windows = self.footer_button(
+            "windows-default",
+            "monitor",
+            if self.confirm_reset {
+                self.tr("ui.windows_default_confirm")
+            } else {
+                self.tr("ui.windows_default")
+            },
+            Box::new(cx.listener(|this, _, _, cx| this.reset_windows(cx))),
+        );
+        if self.confirm_reset {
+            windows = windows.border_color(theme::color(theme::DANGER));
+        }
+
+        div()
+            .w(px(INSPECTOR_W))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(theme::color(theme::SURFACE))
+            .border_l_1()
+            .border_color(theme::color(theme::BORDER))
+            .child(
+                div()
+                    .p(px(16.))
+                    .pb(px(4.))
+                    .child(segmented("tabs", tabs, 36., true)),
+            )
+            .child(
+                div()
+                    .id("inspector-body")
+                    .track_scroll(&self.inspector_scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .children(body),
+            )
+            .child(
+                div()
+                    .p(px(16.))
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.))
+                    .border_t_1()
+                    .border_color(theme::color(theme::BORDER))
+                    .child(restore)
+                    .child(windows),
+            )
+    }
+}

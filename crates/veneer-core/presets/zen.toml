@@ -1,0 +1,32 @@
+id = "zen"
+name = "Zen"
+tagline = "Warm, quiet and nearly empty"
+
+[look]
+apps_mode = "light"
+system_mode = "light"
+accent = "#6B7B6E"
+accent_on_taskbar = false
+accent_on_title_bars = false
+transparency = false
+animations = true
+taskbar_align = "center"
+taskbar_autohide = true
+search = "hidden"
+show_task_view = false
+show_widgets = false
+
+[look.wallpaper]
+kind = "solid"
+color = "#E9E6DF"
+grain = 0.04
+
+[tweaks]
+corner_radius = 8.0
+shadow = 0.15
+blur = 0.4
+opacity = 0.85
+glow = 0.0
+
+[shell]
+widgets = []

@@ -1,0 +1,109 @@
+# Veneer — lộ trình
+
+Veneer: app Windows 11 đổi giao diện bằng một nút bấm. Chọn một kiểu dựng sẵn (preset), bấm Apply,
+app đổi càng nhiều thứ càng tốt; trong mỗi preset có mục tinh chỉnh (bo góc, đổ bóng, độ mờ, độ trong,
+màu nhấn, animation...). Luôn có nút "Restore original" đưa máy về đúng trạng thái trước khi dùng Veneer.
+
+Giao diện song ngữ Việt + Anh (mặc định theo ngôn ngữ hệ thống, đổi được, lưu lại). Mọi chuỗi qua
+`locales/en.toml` + `vi.toml`, test đảm bảo hai file cùng bộ key.
+
+Stack: Rust + gpui-kit 0.9 (gpui-pre =0.3.11), giống Aurum. Chỉ hỗ trợ Windows 11. Dev trên Mac,
+Windows kiểm chứng bằng CI `windows-latest` cho đến khi user chạy trên PC. Repo public, MIT.
+
+## Ba tầng thay đổi
+
+1. **Tầng hệ thống (registry + API chính thức)**: sáng/tối, màu nhấn + bảng màu nhấn, màu nhấn trên
+   taskbar/title bar, trong suốt, hình nền, căn taskbar, tự ẩn, nút Search/Task view/Widgets, animation,
+   con trỏ, bộ âm thanh. An toàn, hoàn tác bằng snapshot.
+2. **Tầng shell tự vẽ (GPUI)**: widget desktop, dock, thanh trên đỉnh, taskbar trong suốt
+   (SetWindowCompositionAttribute). Cần tiến trình nền + icon khay.
+3. **Engine chèn vào Explorer (tự viết, không dùng Windhawk)**: DLL `cdylib` nạp vào explorer.exe qua
+   XAML Diagnostics (`InitializeXamlDiagnosticsEx`, API chính thức dành cho công cụ dev, cách TranslucentTB
+   và Taskbar Styler dùng), sửa cây XAML của taskbar và Start menu: nền, bo góc, khoảng cách, cỡ icon,
+   taskbar nổi kiểu dock. KHÔNG chèn vào dwm.exe (cần SYSTEM, lỗi là đen màn hình). Bắt buộc:
+   bộ đếm crash (explorer chết 2 lần trong 60 giây sau khi nạp thì tự tắt engine), không sửa file hệ thống,
+   gỡ engine = khởi động lại explorer. Không chép code Windhawk/TranslucentTB (GPL-3), tự viết.
+
+Giới hạn đã biết: Windows 11 không cho chỉnh độ bo/đổ bóng cửa sổ của app khác ở mức toàn hệ thống
+(chỉ có tầng dwm). Thanh kéo bo góc/đổ bóng/blur áp cho taskbar (qua engine), dock, thanh trên, widget.
+
+## Tài nguyên: sinh bằng code, không đóng gói ảnh có bản quyền
+
+Hình nền sinh bằng Rust (gradient, mesh, synthwave, sọc, giấy) theo độ phân giải màn hình. Sau này
+con trỏ và âm thanh cũng sinh bằng code. Không dùng hình nền/icon/con trỏ của Apple hay Microsoft.
+
+## Presets (8)
+
+| id | Tên | Ý | Hệ thống | Tinh chỉnh mặc định |
+|---|---|---|---|---|
+| orchard | Orchard | giống macOS | sáng, nhấn #0A84FF, trong suốt, taskbar giữa + tự ẩn (sau: dock + thanh trên), ẩn Search/Task view | bo 14, bóng 0.5, mờ 0.6 |
+| overclock | Overclock | game thủ | tối, nhấn #FF2D55 lên taskbar, trong suốt, nền sọc đỏ trên đen | bo 4, glow 0.8 |
+| liquid-glass | Liquid Glass | kính lỏng | tối, nhấn #7FD3FF, trong suốt, nền mesh cyan/teal/tím | bo 22, mờ 1.0, độ đục 0.55 |
+| zen | Zen | tối giản | sáng, nhấn #6B7B6E, tắt trong suốt, tự ẩn, ẩn mọi nút, nền xám ấm có hạt | bo 8, bóng 0.15 |
+| retro-95 | Retro 95 | thập niên 90 | sáng, nhấn #000080 lên title bar, tắt trong suốt, tắt animation, taskbar trái, nền teal #008080 | bo 0, bóng cứng |
+| neon-tokyo | Neon Tokyo | cyberpunk | tối, nhấn #FF00A0 lên taskbar, nền synthwave (mặt trời + lưới) | bo 6, glow 1.0 |
+| paper | Paper | giấy, đọc lâu | sáng, nhấn #333333, tắt trong suốt, tắt animation, nền giấy #F4F1EA | bo 2, bóng 0 |
+| nordic | Nordic | bảng màu Nord | tối, nhấn #88C0D0, nền gradient #2E3440→#3B4252 có cực quang #A3BE8C | bo 10, bóng 0.3 |
+
+## Vị trí + kích thước taskbar
+
+Windows 11 chính thức chỉ cho taskbar nằm đáy, không chỉnh cao (TaskbarSi bị bỏ từ 22H2). Nên làm hai đường:
+
+1. **Taskbar thật** (giữ nguyên chức năng Windows):
+   - Đáy: luôn được. Đỉnh: thử nghiệm qua `StuckRects3` (byte cạnh = 1) + restart explorer; một số bản build
+     flyout lịch/khay mở sai chỗ ⇒ đánh dấu "experimental", hỏng thì tự quay về đáy.
+   - Cao / cỡ icon / độ dài (co lại ôm icon, nổi cách mép, bo góc kiểu dock): qua engine XAML (M2–M4), thử nghiệm.
+   - Trái / phải dọc: không làm cho taskbar thật (cần hook code explorer, dễ vỡ).
+2. **Veneer Bar** (M4, cửa sổ GPUI đăng ký AppBar bằng `SHAppBarMessage` — API chính thức, Windows tự chừa chỗ):
+   đặt được ở **cả 4 cạnh**, chỉnh độ dày, độ dài (% cạnh), nổi/dính mép, căn đầu/giữa/cuối. Bật Veneer Bar thì
+   taskbar thật chuyển tự ẩn. Có danh sách cửa sổ đang mở, ghim app, khay, đồng hồ. Dock của Orchard và thanh trên
+   của Neon Tokyo là hai cấu hình của Veneer Bar.
+
+Model (`ShellSpec.bar`): `edge` (bottom/top/left/right), `thickness` px 28–96, `length` 0.2–1.0, `floating` bool,
+`margin` px 0–24, `align` (start/center/end), `icon_size` px 16–48, `use_veneer_bar` bool.
+
+## Hai kiểu "quay lại"
+
+- **Restore original**: về đúng trạng thái máy trước lần đầu dùng Veneer (snapshot gốc).
+- **Reset to Windows default**: đưa về giao diện mặc định xuất xưởng của Windows 11, không cần snapshot:
+  sáng (apps + system), màu nhấn #0078D4, AutoColorization 0, accent không lên taskbar/title bar, trong suốt bật,
+  animation bật, taskbar giữa, không tự ẩn, Search dạng box, Task view hiện, Widgets hiện,
+  hình nền `C:\Windows\Web\Wallpaper\Windows\img0.jpg` (thiếu file thì giữ hình nền hiện tại, báo Skipped).
+  Từ M2 trở đi còn tắt engine, dock, thanh trên, widget, khôi phục con trỏ + âm thanh mặc định.
+  Nút này cũng chụp snapshot gốc nếu chưa có (để vẫn Restore được). Có hộp xác nhận trước khi chạy.
+
+## Quyết định sau review (2026-12-07)
+
+- Snapshot: nhật ký từng value (Absent/Value/Unreadable), `schema_version`, ghi bản gốc ngay trước lần ghi đầu.
+  Dấu `HKCU\Software\Veneer\Applied` ngoài thư mục dữ liệu: mất snapshot mà dấu còn ⇒ không chụp lại, chỉ cho
+  Reset to Windows default.
+- Hình nền qua COM `IDesktopWallpaper` theo từng màn hình (sinh ảnh đúng độ phân giải từng màn), lưu đường dẫn gốc
+  + bản sao; đang slideshow/Spotlight ⇒ mặc định không đụng hình nền. Ảnh để ở `%LOCALAPPDATA%`, tên theo hash.
+- Backend đổi sang `plan(&Preset) -> Vec<Change>` + `execute`, chạy trên thread COM riêng. Cho ra luôn: xem trước
+  thay đổi, khoá hạng mục ("giữ hình nền của tôi"), undo lần Apply cuối.
+- `capabilities()` dò quyền ghi (TaskbarDa có thể bị chặn) ⇒ Skipped + ẩn switch, không báo lỗi mãi.
+- Màu: kiểm trên PC (AccentColor ABGR vs ColorizationColor ARGB, AccentPalette, StartColorMenu); spike
+  `uxtheme` SetUserColorPreference. `needs_explorer_restart` mặc định false; broadcast bằng SendMessageTimeoutW.
+- Bỏ mẹo StuckRects3 đưa taskbar lên đỉnh (nhiều khả năng đã chết từ 22H2) — đỉnh/trái/phải chỉ qua Veneer Bar.
+  Taskbar trong suốt chuyển sang tầng 3 (engine).
+- Thêm `veneer-probe` + log file + nút "Copy diagnostics" + CLI `veneer apply/restore/reset/status` ở M1.
+- **Agent nền tối thiểu** (`veneer.exe --agent`, khay, mutex một bản, tự chạy) lên trước engine. Engine: cờ "armed"
+  ghi trước khi chèn, giữ Shift khi khởi động để bỏ qua, selector XAML theo dải build, build lạ ⇒ tự tắt,
+  Start menu là tiến trình riêng, DLL chép tên theo hash, phát hiện Windhawk/StartAllBack/ExplorerPatcher ⇒ không bật.
+- Thử thuộc tính DWM áp lên cửa sổ app khác (corner preference, border/caption color) qua agent — có thể cho
+  góc vuông Retro 95, viền neon Overclock mà không chèn DLL.
+- Veneer Bar v1: không khay, không jump list; tách thanh trên đỉnh (M) và dock (L); né game toàn màn hình.
+- Kiểm Windows 11 thật: thử runner `windows-11-arm` của GitHub và VM Win11 ARM trên Mac.
+
+## Mốc
+
+- **M0** — workspace, `veneer-core` (model preset, tinh chỉnh, sinh hình nền, bảng màu nhấn, snapshot,
+  trait Backend, MockBackend), `veneer-app` (giao diện GPUI chạy với MockBackend), CI macOS + Windows.
+- **M1** — `veneer-win`: backend thật cho tầng 1 (trừ con trỏ, âm thanh), snapshot gốc + restore, test
+  khứ hồi registry trên CI Windows. → user chạy thử trên PC.
+- **M1.5** — agent nền tối thiểu (khay, mutex, tự chạy) + thuộc tính DWM cho cửa sổ app khác + con trỏ sinh bằng code.
+- **M2** — spike engine tầng 3: DLL XAML Diagnostics làm taskbar trong suốt + bo góc trên máy thật.
+  Kết quả quyết định dock là taskbar thật được tạo dáng hay cửa sổ GPUI riêng.
+- **M3** — tiến trình nền + icon khay, widget desktop (đồng hồ, lịch, CPU/GPU/RAM, nhạc đang phát).
+- **M4** — dock + thanh trên đỉnh (theo kết quả M2), tinh chỉnh tầng 3 đầy đủ.
+- **M5** — con trỏ + bộ âm thanh sinh bằng code, bộ cài, tự chạy cùng Windows.
