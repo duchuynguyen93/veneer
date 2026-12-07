@@ -9,7 +9,7 @@
 "ui.reset_preset" = "Reset this preset"
 "ui.restart_explorer" = "Restart Explorer"
 "ui.note_engine" = "Radius, shadow, blur and glow shape the dock, widgets and taskbar engine (coming in M2–M4)."
-"ui.note_taskbar" = "Top is experimental on the real taskbar; left/right need Veneer Bar (M4)."
+"ui.note_taskbar" = "Windows 11 keeps its own taskbar at the bottom. Top, left and right use Veneer Bar (coming in M4)."
 "ui.section_taskbar" = "Taskbar"
 "ui.section_accent" = "Accent colour"
 "ui.language" = "Language"

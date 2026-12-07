@@ -353,8 +353,8 @@ impl VeneerApp {
         f(&mut p);
         p.tweaks = p.tweaks.clamped();
         p.shell.bar = p.shell.bar.clamped();
-        // Left/right bars only exist as the Veneer Bar, so choosing them switches it on.
-        if p.shell.bar.edge.is_vertical() {
+        // Windows 11 keeps its own taskbar at the bottom: any other edge is the Veneer Bar.
+        if p.shell.bar.edge != BarEdge::Bottom {
             p.shell.bar.use_veneer_bar = true;
         }
         theme::set_accent(cx, p.look.accent);

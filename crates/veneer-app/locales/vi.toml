@@ -9,7 +9,7 @@
 "ui.reset_preset" = "Đặt lại kiểu này"
 "ui.restart_explorer" = "Khởi động lại Explorer"
 "ui.note_engine" = "Độ bo góc, đổ bóng, độ mờ và phát sáng áp dụng cho dock, widget và engine taskbar (sẽ có ở M2–M4)."
-"ui.note_taskbar" = "Cạnh trên là thử nghiệm với taskbar thật; cạnh trái/phải cần Veneer Bar (M4)."
+"ui.note_taskbar" = "Windows 11 chỉ cho taskbar gốc nằm dưới đáy. Cạnh trên, trái, phải dùng Veneer Bar (sẽ có ở M4)."
 "ui.section_taskbar" = "Vị trí taskbar"
 "ui.section_accent" = "Màu nhấn"
 "ui.language" = "Ngôn ngữ"
