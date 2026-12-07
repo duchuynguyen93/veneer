@@ -2,8 +2,11 @@
 
 use crate::model::Rgb;
 
-/// Lightness of the darkest shade, `[7]`.
-const DARKEST: f32 = 0.1;
+/// Lightness of the darkest shade, `[6]`.
+const DARKEST: f32 = 0.2;
+/// `[7]` is not a shade: Windows 11 25H2 stores this fixed orange there for every accent
+/// (seen with `veneer-probe` on a stock install: palette for #0078D4 ends in `F7 63 0C 00`).
+const PALETTE_TAIL: Rgb = Rgb(0xF7, 0x63, 0x0C);
 
 fn to_hsl(c: Rgb) -> (f32, f32, f32) {
     let (r, g, b) = (
@@ -88,7 +91,8 @@ pub fn lightness(c: Rgb) -> f32 {
 }
 
 /// Eight shades from lightest to darkest. `[3]` is the accent itself, like Windows'
-/// `AccentPalette`; `[0..3]` are lighter, `[4..8]` darker, `[7]` has lightness 0.1.
+/// `AccentPalette`; `[0..3]` are lighter, `[4..7]` darker (`[6]` lightness 0.2), `[7]` is
+/// Windows' fixed tail colour.
 pub fn accent_palette(accent: Rgb) -> [Rgb; 8] {
     let (h, s, l) = to_hsl(accent);
     let light_end = (l + 0.04).clamp(0.9, 1.0);
@@ -98,10 +102,14 @@ pub fn accent_palette(accent: Rgb) -> [Rgb; 8] {
         if i == 3 {
             continue;
         }
+        if i == 7 {
+            *slot = PALETTE_TAIL;
+            continue;
+        }
         let shade = if i < 3 {
             l + (light_end - l) * (3 - i) as f32 / 3.0
         } else {
-            l - (l - dark_end) * (i - 3) as f32 / 4.0
+            l - (l - dark_end) * (i - 3) as f32 / 3.0
         };
         *slot = from_hsl(h, s, shade);
     }
@@ -152,7 +160,8 @@ mod tests {
     fn palette_lightness_decreases() {
         for a in ACCENTS {
             let p = accent_palette(a);
-            for w in p.windows(2) {
+            assert_eq!(p[7], PALETTE_TAIL);
+            for w in p[..7].windows(2) {
                 // Tolerance covers the u8 rounding of each shade.
                 assert!(
                     lightness(w[1]) <= lightness(w[0]) + 0.01,
@@ -161,8 +170,8 @@ mod tests {
                     w[1]
                 );
             }
-            assert!(lightness(p[0]) > lightness(p[7]));
-            assert!(lightness(p[7]) <= 0.11);
+            assert!(lightness(p[0]) > lightness(p[6]));
+            assert!(lightness(p[6]) <= 0.21);
         }
     }
 
