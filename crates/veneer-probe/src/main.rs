@@ -1,6 +1,7 @@
 //! `veneer-probe`: prints what Windows says about the things Veneer is unsure of, so the answers
-//! can be checked on a real PC. It never changes anything except in `live` mode, which flips a
-//! setting, asks what you saw and puts it back.
+//! can be checked on a real PC. It only reads (checking which settings Windows protects writes
+//! each value back as it is), except in `live` mode, which flips a setting, asks what you saw and
+//! puts it back.
 //!
 //! ```text
 //! veneer-probe        report of versions, registry values, taskbar and wallpaper state

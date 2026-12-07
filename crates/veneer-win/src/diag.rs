@@ -167,6 +167,11 @@ fn show(v: &windows_registry::Value) -> String {
 /// `"<hive>\<path>\<name>" -> "<type> <data>"` for one watched key. A missing key gives the
 /// single entry `"<hive>\<path>" -> "(key does not exist)"`.
 pub fn dump_key(w: &Watched) -> BTreeMap<String, String> {
+    dump_key_with(w, w.filter)
+}
+
+/// Like [`dump_key`] but with `filter` instead of the watched key's own.
+pub fn dump_key_with(w: &Watched, filter: Filter) -> BTreeMap<String, String> {
     let base = format!("{}\\{}", w.hive.name(), w.path);
     let mut out = BTreeMap::new();
     let key = match w.hive.root().open(w.path) {
@@ -183,7 +188,7 @@ pub fn dump_key(w: &Watched) -> BTreeMap<String, String> {
     match key.values() {
         Ok(values) => {
             for (name, value) in values {
-                if w.filter.matches(&name) {
+                if filter.matches(&name) {
                     out.insert(format!("{base}\\{name}"), show(&value));
                 }
             }
@@ -223,11 +228,12 @@ fn shell_state() -> BTreeMap<String, String> {
     out
 }
 
-/// Everything `veneer-probe diff` compares.
+/// Everything `veneer-probe diff` compares: every value of every watched key (the default
+/// report's name filters would hide exactly the unknown values diff is there to find).
 pub fn dump_all() -> BTreeMap<String, String> {
     let mut all = shell_state();
     for w in WATCHED {
-        all.extend(dump_key(w));
+        all.extend(dump_key_with(w, Filter::All));
     }
     all
 }

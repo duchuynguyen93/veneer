@@ -25,10 +25,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
-      # Round trips against the real registry; they change the theme and put it back.
-      - run: cargo test -p veneer-win
-        env:
-          VENEER_SYSTEM_TESTS: "1"
       - run: cargo build -p veneer-app -p veneer-probe --release
       - uses: actions/upload-artifact@v4
         with:
@@ -37,6 +33,11 @@ jobs:
             target/release/veneer.exe
             target/release/veneer-probe.exe
           retention-days: 7
+      # Round trips against the real registry; they change the theme and put it back. After
+      # the upload so a failing assertion cannot cost the artifact.
+      - run: cargo test -p veneer-win
+        env:
+          VENEER_SYSTEM_TESTS: "1"
 
   # Windows 11 client (ARM), the closest thing to a real PC the runners offer. No window
   # is shown there, so the app is not built; the probe and the system tests run.

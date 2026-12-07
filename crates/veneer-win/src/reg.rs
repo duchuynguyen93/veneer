@@ -160,13 +160,14 @@ pub fn write_hkcu(
         .map_err(|e| BackendError::Write(format!("{path}\\{name}: {}", describe(&e))))
 }
 
-/// Tries to write the value back as it is (an absent value is written and deleted at once).
+/// Tries to write the value back as it is (an absent value gets `dummy` written and is deleted
+/// at once; `dummy` is the Windows default so nothing flickers).
 /// Returns the error when Windows refuses; used to find protected keys.
-pub fn probe_write(path: &str, name: &str) -> Result<(), Error> {
+pub fn probe_write(path: &str, name: &str, dummy: &SettingValue) -> Result<(), Error> {
     match read_hkcu(path, name) {
         Captured::Value(v) => write_hkcu_raw(path, name, Some(&v)),
         Captured::Absent => {
-            write_hkcu_raw(path, name, Some(&SettingValue::Dword(0)))?;
+            write_hkcu_raw(path, name, Some(&dummy.clone().normalized()))?;
             write_hkcu_raw(path, name, None)
         }
         // Not readable, so not safe to overwrite; leave it to the real write to fail.

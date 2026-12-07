@@ -74,9 +74,14 @@ impl WinBackend {
 
     fn probe_protected(&self) -> BTreeSet<SettingKey> {
         let mut protected = BTreeSet::new();
+        let defaults: std::collections::BTreeMap<_, _> =
+            look_values(&SystemLook::windows_default())
+                .into_iter()
+                .collect();
         for key in ALL_KEYS {
             if let Loc::Reg(path, name) = reg::loc(key)
-                && let Err(e) = reg::probe_write(path, name)
+                && let Some(dummy) = defaults.get(&key)
+                && let Err(e) = reg::probe_write(path, name, dummy)
                 && reg::code(&e) == ACCESS_DENIED
             {
                 protected.insert(key);

@@ -49,7 +49,9 @@ Output is one `[ok]`, `[skip]` or `[fail]` line per item. Exit code 0 done, 1 so
 ## veneer-probe
 
 `veneer-probe.exe` (from the CI artifact) reads what Windows says about the settings Veneer touches.
-It changes nothing, except `live`, which flips a setting, asks what you saw and puts it back.
+It only reads, except that checking which settings Windows protects writes each value back as it
+is (and briefly writes and deletes a Windows-default value for ones that are absent), and `live`, which
+flips a setting, asks what you saw and puts it back.
 
 ```text
 veneer-probe        report: versions, registry values, taskbar, wallpaper, monitors

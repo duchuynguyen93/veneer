@@ -248,10 +248,32 @@ fn snapshot_lost(backend: &dyn Backend, store: &Store) -> bool {
             if let WallpaperKind::Picture { path, .. } = &w.kind {
                 paths.push(path);
             }
-            paths.into_iter().any(|p| is_inside(&dir, p))
+            let leftovers: Vec<String> = store
+                .leftover_wallpapers()
+                .iter()
+                .map(|p| p.to_lowercase())
+                .collect();
+            paths
+                .into_iter()
+                .any(|p| is_inside(&dir, p) && !leftovers.contains(&p.to_lowercase()))
         }
         _ => false,
     }
+}
+
+/// Remembers our generated wallpapers that are still set after a Restore or Reset which had no
+/// original wallpaper to put back, so the next Apply is not taken for "snapshot lost".
+fn record_leftover_wallpapers(backend: &dyn Backend, store: &Store) {
+    let dir = store.wallpapers_dir();
+    let mut paths = Vec::new();
+    if let Captured::Value(w) = backend.read_wallpaper() {
+        if let WallpaperKind::Picture { path, .. } = &w.kind {
+            paths.push(path.clone());
+        }
+        paths.extend(w.per_monitor.iter().map(|(_, p)| p.clone()));
+    }
+    paths.retain(|p| is_inside(&dir, p));
+    store.set_leftover_wallpapers(&paths);
 }
 
 /// Whether the wallpaper the user had before Veneer is a slideshow or Spotlight.
@@ -402,6 +424,8 @@ fn apply_look(
         if store.snapshot_exists() && !backend.marker() {
             backend.set_marker(true)?;
         }
+        // A snapshot exists again, so earlier leftovers no longer matter.
+        store.set_leftover_wallpapers(&[]);
     }
 
     let report = backend.apply(look, &skip, &plan);
@@ -419,6 +443,7 @@ fn apply_look(
     if lost && clean {
         // The PC now has the factory look, so the next apply may take a fresh snapshot of it.
         backend.set_marker(false)?;
+        record_leftover_wallpapers(backend, store);
     }
     Ok(report)
 }
@@ -456,6 +481,7 @@ pub fn restore_original(
         backend.set_marker(false)?;
         // The wallpaper backup stays on disk: the system may now point at it.
         store.clear_original_snapshot()?;
+        record_leftover_wallpapers(backend, store);
     }
     Ok(Some(report))
 }
@@ -1058,6 +1084,29 @@ mod tests {
     }
 
     #[test]
+    fn apply_restore_apply_without_an_original_wallpaper_is_not_lost() {
+        // No wallpaper recorded (Restore cannot put one back): our PNG stays set afterwards.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path().join("veneer"));
+        let mut backend = MockBackend::new();
+        let presets = builtin();
+        let opts = ApplyOptions::default();
+        apply_preset(&mut backend, &store, &presets[1], &opts).unwrap();
+        restore_original(&mut backend, &store).unwrap().unwrap();
+        apply_preset(&mut backend, &store, &presets[2], &opts).unwrap();
+        assert!(store.original_snapshot().unwrap().is_some());
+        restore_original(&mut backend, &store).unwrap().unwrap();
+
+        // Lost, then Reset (the stock wallpaper may be missing): the next Apply must not be
+        // refused again.
+        apply_preset(&mut backend, &store, &presets[1], &opts).unwrap();
+        store.clear_original_snapshot().unwrap();
+        reset_to_windows_default(&mut backend, &store).unwrap();
+        apply_preset(&mut backend, &store, &presets[3], &opts).unwrap();
+        assert!(store.original_snapshot().unwrap().is_some());
+    }
+
+    #[test]
     fn locked_categories_are_neither_captured_nor_applied() {
         let (_tmp, store, mut backend, presets) = setup();
         let before = backend.state().clone();
@@ -1066,7 +1115,7 @@ mod tests {
             ..Default::default()
         };
         // Orchard differs from the default in several taskbar keys.
-        let r = apply_preset(&mut backend, &store, &presets[1], &opts).unwrap();
+        let r = apply_preset(&mut backend, &store, &presets[0], &opts).unwrap();
         let snap = store.original_snapshot().unwrap().unwrap();
         assert!(snap.wallpaper.is_none());
         for key in snap.settings.keys() {
@@ -1083,8 +1132,24 @@ mod tests {
         }
         assert_eq!(backend.state().wallpaper, before.wallpaper);
         assert_ne!(
-            backend.read(SettingKey::AppsLight),
-            before.settings[&SettingKey::AppsLight]
+            backend.read(SettingKey::DwmAccentColor),
+            before.settings[&SettingKey::DwmAccentColor]
+        );
+        // Not vacuous: unlocked, this preset would have changed the locked taskbar keys.
+        let wanted: std::collections::BTreeMap<_, _> =
+            crate::look_values(&presets[0].look).into_iter().collect();
+        assert!(
+            [
+                SettingKey::TaskbarAutohide,
+                SettingKey::SearchMode,
+                SettingKey::TaskbarDa
+            ]
+            .iter()
+            .any(|k| wanted[k].clone().normalized()
+                != match &before.settings[k] {
+                    Captured::Value(v) => v.clone(),
+                    _ => panic!(),
+                })
         );
         assert!(skipped_with(
             item(&r, ApplyItemKind::Wallpaper),

@@ -83,13 +83,17 @@ pub fn run(args: &[String]) -> i32 {
     if command == "status" {
         return status(&store, backend.as_ref(), &caps);
     }
-    if !caps.supported() {
-        eprintln!("{}", text("ui.banner.unsupported"));
-        return 2;
-    }
-    if caps.high_contrast {
-        eprintln!("{}", text("ui.banner.contrast"));
-        return 2;
+    // Only `apply` is blocked (as in the window): restore and reset must stay possible, e.g.
+    // after high contrast was switched on.
+    if command == "apply" {
+        if !caps.supported() {
+            eprintln!("{}", text("ui.banner.unsupported"));
+            return 2;
+        }
+        if caps.high_contrast {
+            eprintln!("{}", text("ui.banner.contrast"));
+            return 2;
+        }
     }
     let result = match command {
         "apply" => apply(args, &store, backend.as_mut()),

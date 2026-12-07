@@ -174,6 +174,27 @@ impl Store {
         self.cache.join("wallpapers")
     }
 
+    fn restored_path(&self) -> PathBuf {
+        self.cache.join("restored-wallpaper.txt")
+    }
+
+    /// Wallpaper paths (ours) that a finished Restore or Reset left in place because there was
+    /// no original wallpaper to put back. They must not be mistaken for a lost snapshot.
+    pub fn leftover_wallpapers(&self) -> Vec<String> {
+        fs::read_to_string(self.restored_path())
+            .map(|t| t.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn set_leftover_wallpapers(&self, paths: &[String]) {
+        let _ = if paths.is_empty() {
+            fs::remove_file(self.restored_path())
+        } else {
+            write_atomic(&self.restored_path(), paths.join("\n").as_bytes())
+                .map_err(|_| std::io::Error::other("cannot write the leftover wallpaper list"))
+        };
+    }
+
     pub fn log_path(&self) -> PathBuf {
         self.cache.join("veneer.log")
     }
