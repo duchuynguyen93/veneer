@@ -25,6 +25,9 @@ icons!(
     "minus",
     "info",
     "loader-circle",
+    "bug",
+    "triangle-alert",
+    "external-link",
 );
 
 pub struct Assets;

@@ -77,12 +77,28 @@ impl VeneerApp {
                     ),
             )
             .child(div().flex_1())
+            .child(
+                div()
+                    .id("diagnostics")
+                    .mr(px(8.))
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::color(theme::SURFACE_2)))
+                    .tooltip(tip(self.tr("ui.diag_tip")))
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_diagnostics(cx)))
+                    .child(icon("bug", 15., theme::color(theme::TEXT_3))),
+            )
             .child(div().mr(px(8.)).child(self.lang_switch(cx)))
     }
 
     fn apply_button(&self, accent: Rgb, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = theme::ui_accent(accent);
         let fg = theme::on_color(bg);
+        let blocked = self.blocked_banner().is_some();
         let busy = self.busy.is_some();
         let label = match (self.busy, self.applied_flash) {
             (Some(key), _) => self.tr(key),
@@ -107,12 +123,12 @@ impl VeneerApp {
             .rounded(px(10.))
             .bg(theme::rgb_to_hsla(bg))
             .text_color(fg)
-            .when(!busy, |d| {
+            .when(!busy && !blocked, |d| {
                 d.cursor_pointer()
                     .hover(|s| s.opacity(0.92))
                     .on_click(cx.listener(|this, _, _, cx| this.apply(cx)))
             })
-            .when(busy, |d| d.opacity(0.7))
+            .when(busy || blocked, |d| d.opacity(0.7))
             .child(glyph)
             .child(
                 div()
@@ -332,7 +348,10 @@ impl VeneerApp {
         let stage_w = f32::from(vp.width) - INSPECTOR_W;
         // The screen takes the width of the stage, but never so much height that the name row
         // and the preset strip below it fall off the window.
-        let below = 20.0 + 56.0 + 24.0 + 16.0 + 6.0 + (THUMB_W - 8.0) * 9.0 / 16.0 + 40.0 + 12.0;
+        let banner = self.blocked_banner();
+        let banner_h = if banner.is_some() { 52.0 } else { 0.0 };
+        let below =
+            banner_h + 20.0 + 56.0 + 24.0 + 16.0 + 6.0 + (THUMB_W - 8.0) * 9.0 / 16.0 + 40.0 + 12.0;
         let max_h = f32::from(vp.height) - TITLE_BAR_H - STAGE_PAD * 2.0 - below;
         let screen_w = (stage_w - STAGE_PAD * 2.0)
             .min(max_h * 16.0 / 9.0)
@@ -370,6 +389,30 @@ impl VeneerApp {
                     .p(px(STAGE_PAD))
                     .flex()
                     .flex_col()
+                    .children(banner.map(|key| {
+                        div()
+                            .mb(px(12.))
+                            .h(px(40.))
+                            .px(px(14.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.))
+                            .rounded(px(10.))
+                            .bg(theme::color(theme::SURFACE_2))
+                            .border_1()
+                            .border_color(theme::color(theme::DANGER).opacity(0.6))
+                            .child(icon("triangle-alert", 16., theme::color(theme::DANGER)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .text_color(theme::color(theme::TEXT))
+                                    .child(self.tr(key)),
+                            )
+                    }))
                     .child(div().flex().flex_row().child(screen))
                     .child(
                         div()
@@ -425,10 +468,169 @@ impl VeneerApp {
     }
 }
 
+impl VeneerApp {
+    fn dialog_button(
+        &self,
+        id: &'static str,
+        label: String,
+        primary: Option<Hsla>,
+        on_click: ClickHandler,
+    ) -> Stateful<Div> {
+        let b = div()
+            .id(id)
+            .h(px(36.))
+            .px(px(14.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(10.))
+            .cursor_pointer()
+            .text_size(px(13.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .on_click(on_click);
+        match primary {
+            Some(bg) => b
+                .bg(bg)
+                .text_color(theme::on_color(theme::ui_accent(
+                    self.effective(self.selected).look.accent,
+                )))
+                .hover(|s| s.opacity(0.92)),
+            None => b
+                .bg(theme::color(theme::SURFACE_3))
+                .text_color(theme::color(theme::TEXT))
+                .hover(|s| s.bg(theme::color(theme::BORDER_STRONG))),
+        }
+        .child(label)
+    }
+
+    /// Shown when the record of the original look is gone (see `CoreError::SnapshotLost`).
+    fn lost_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.snapshot_lost {
+            return None;
+        }
+        let accent = theme::ui_accent_color(self.effective(self.selected).look.accent);
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme::color(0x000000).opacity(0.6))
+                .child(
+                    div()
+                        .w(px(460.))
+                        .p(px(24.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .rounded(px(14.))
+                        .bg(theme::color(theme::SURFACE_2))
+                        .border_1()
+                        .border_color(theme::color(theme::BORDER_STRONG))
+                        .shadow(vec![BoxShadow {
+                            color: theme::color(0x000000).opacity(0.5),
+                            offset: point(px(0.), px(16.)),
+                            blur_radius: px(48.),
+                            spread_radius: px(0.),
+                            inset: false,
+                        }])
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(icon("triangle-alert", 18., theme::color(theme::DANGER)))
+                                .child(
+                                    div()
+                                        .text_size(px(16.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::color(theme::TEXT))
+                                        .child(self.tr("ui.lost.title")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(theme::color(theme::TEXT_2))
+                                .child(self.tr("ui.lost.body")),
+                        )
+                        .child(
+                            div()
+                                .mt(px(8.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .child(self.dialog_button(
+                                    "lost-reset",
+                                    self.tr("ui.lost.reset"),
+                                    Some(accent),
+                                    Box::new(
+                                        cx.listener(|this, _, _, cx| this.reset_from_lost(cx)),
+                                    ),
+                                ))
+                                .child(self.dialog_button(
+                                    "lost-force",
+                                    self.tr("ui.lost.force"),
+                                    None,
+                                    Box::new(
+                                        cx.listener(|this, _, _, cx| this.apply_with(true, cx)),
+                                    ),
+                                ))
+                                .child(self.dialog_button(
+                                    "lost-cancel",
+                                    self.tr("ui.lost.cancel"),
+                                    None,
+                                    Box::new(cx.listener(|this, _, _, cx| this.dismiss_lost(cx))),
+                                )),
+                        ),
+                ),
+        )
+    }
+
+    fn toast_pill(&self) -> Option<Div> {
+        let key = self.toast?;
+        Some(
+            div()
+                .absolute()
+                .bottom(px(24.))
+                .left_0()
+                .w_full()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .h(px(36.))
+                        .px(px(14.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded_full()
+                        .bg(theme::color(theme::SURFACE_3))
+                        .border_1()
+                        .border_color(theme::color(theme::BORDER_STRONG))
+                        .child(icon("check", 14., theme::color(theme::OK)))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(theme::color(theme::TEXT))
+                                .child(self.tr(key)),
+                        ),
+                ),
+        )
+    }
+}
+
 impl Render for VeneerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = theme::ui_accent_color(self.effective(self.selected).look.accent);
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -445,5 +647,7 @@ impl Render for VeneerApp {
                     .child(self.render_stage(window, cx))
                     .child(self.render_inspector(cx)),
             )
+            .children(self.lost_dialog(cx))
+            .children(self.toast_pill())
     }
 }

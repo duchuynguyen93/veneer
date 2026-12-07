@@ -4,7 +4,7 @@ use gpui_kit::component::slider::Slider;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use veneer_core::{BarAlign, BarEdge, Preset, Rgb, SearchMode};
+use veneer_core::{BarAlign, BarEdge, LockCategory, Preset, Rgb, SearchMode, SettingKey};
 
 use super::widgets::{ClickHandler, Segment, card, hairline, icon, segmented, tip};
 use crate::app::{Knob, Tab, VeneerApp};
@@ -97,7 +97,7 @@ impl VeneerApp {
         cx: &mut Context<Self>,
         set: fn(&mut Preset, T),
     ) -> Div {
-        let segments = options
+        let segments: Vec<Segment> = options
             .iter()
             .map(|(value, name)| {
                 let value = *value;
@@ -112,6 +112,17 @@ impl VeneerApp {
                 }
             })
             .collect();
+        // Four options do not fit one row in the inspector (long Vietnamese labels): two rows.
+        let controls: Vec<Div> = if segments.len() > 3 {
+            let mut first = segments;
+            let second = first.split_off(2);
+            vec![
+                segmented(id, first, 32., true),
+                segmented("choice-row-2", second, 32., true),
+            ]
+        } else {
+            vec![segmented(id, segments, 32., true)]
+        };
         div()
             .flex()
             .flex_col()
@@ -123,7 +134,102 @@ impl VeneerApp {
                     .text_color(theme::color(theme::TEXT))
                     .child(label.to_string()),
             )
-            .child(segmented(id, segments, 32., true))
+            .children(controls)
+    }
+
+    /// Why a row cannot be changed right now: its keys are protected by Windows (with a button
+    /// to the matching Windows settings page), or `other` (a tooltip key).
+    fn lock_reason(
+        &self,
+        keys: &[SettingKey],
+        settings_page: bool,
+        other: Option<&str>,
+    ) -> Option<(String, bool)> {
+        if self.is_protected(keys) {
+            Some((self.tr("ui.protected_tip"), settings_page))
+        } else {
+            other.map(|k| (self.tr(k), false))
+        }
+    }
+
+    /// Dims `row` and blocks it when `why` is set; the tooltip says why.
+    fn guard(&self, id: &'static str, row: Div, why: Option<(String, bool)>) -> Div {
+        let Some((tip_text, settings_button)) = why else {
+            return row;
+        };
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .opacity(0.45)
+                    .child(row)
+                    .child(
+                        div()
+                            .id(id)
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .occlude()
+                            .tooltip(tip(tip_text)),
+                    ),
+            )
+            .when(settings_button, |d| {
+                d.child(
+                    div()
+                        .id((id, 1usize))
+                        .size(px(28.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::color(theme::SURFACE_3)))
+                        .tooltip(tip(self.tr("ui.open_settings_tip")))
+                        .on_click(|_, _, _| veneer_win::open_uri("ms-settings:taskbar"))
+                        .child(icon("external-link", 14., theme::color(theme::TEXT_2))),
+                )
+            })
+    }
+
+    /// A switch bound to `Settings` rather than the preset.
+    fn settings_switch(
+        &self,
+        id: &'static str,
+        label: String,
+        checked: bool,
+        accent: Hsla,
+        cx: &mut Context<Self>,
+        on_set: fn(&mut Self, bool, &mut Context<Self>),
+    ) -> Div {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .min_h(px(36.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(13.))
+                    .text_color(theme::color(theme::TEXT))
+                    .child(label),
+            )
+            .child(
+                Switch::new(id)
+                    .checked(checked)
+                    .color(accent)
+                    .on_change(cx.listener(move |this, v: &bool, _, cx| on_set(this, *v, cx))),
+            )
     }
 
     fn note(&self, key: &str) -> Div {
@@ -336,33 +442,49 @@ impl VeneerApp {
                     |p, v| p.shell.bar.use_veneer_bar = v,
                 ))
                 .child(hairline())
-                .child(self.switch_row(
-                    "autohide",
-                    &self.tr("sw.autohide"),
-                    p.look.taskbar_autohide,
-                    accent,
-                    cx,
-                    |p, v| p.look.taskbar_autohide = v,
+                .child(self.guard(
+                    "g-autohide",
+                    self.switch_row(
+                        "autohide",
+                        &self.tr("sw.autohide"),
+                        p.look.taskbar_autohide,
+                        accent,
+                        cx,
+                        |p, v| p.look.taskbar_autohide = v,
+                    ),
+                    self.lock_reason(&[SettingKey::TaskbarAutohide], true, None),
                 ))
                 .child(hairline())
-                .child(search)
-                .child(hairline())
-                .child(self.switch_row(
-                    "taskview",
-                    &self.tr("sw.taskview"),
-                    p.look.show_task_view,
-                    accent,
-                    cx,
-                    |p, v| p.look.show_task_view = v,
+                .child(self.guard(
+                    "g-search",
+                    search,
+                    self.lock_reason(&[SettingKey::SearchMode], true, None),
                 ))
                 .child(hairline())
-                .child(self.switch_row(
-                    "widgets",
-                    &self.tr("sw.widgets"),
-                    p.look.show_widgets,
-                    accent,
-                    cx,
-                    |p, v| p.look.show_widgets = v,
+                .child(self.guard(
+                    "g-taskview",
+                    self.switch_row(
+                        "taskview",
+                        &self.tr("sw.taskview"),
+                        p.look.show_task_view,
+                        accent,
+                        cx,
+                        |p, v| p.look.show_task_view = v,
+                    ),
+                    self.lock_reason(&[SettingKey::ShowTaskView], true, None),
+                ))
+                .child(hairline())
+                .child(self.guard(
+                    "g-widgets",
+                    self.switch_row(
+                        "widgets",
+                        &self.tr("sw.widgets"),
+                        p.look.show_widgets,
+                        accent,
+                        cx,
+                        |p, v| p.look.show_widgets = v,
+                    ),
+                    self.lock_reason(&[SettingKey::TaskbarDa], true, None),
                 )),
             self.note("ui.note_taskbar"),
         ]
@@ -373,7 +495,8 @@ impl VeneerApp {
         let dark = look.apps_mode == veneer_core::ThemeMode::Dark;
         vec![
             card(&self.tr("card.appearance"))
-                .child(
+                .child(self.guard(
+                    "g-dark",
                     self.switch_row("dark", &self.tr("sw.dark"), dark, accent, cx, |p, v| {
                         let m = if v {
                             veneer_core::ThemeMode::Dark
@@ -383,15 +506,24 @@ impl VeneerApp {
                         p.look.apps_mode = m;
                         p.look.system_mode = m;
                     }),
-                )
+                    self.lock_reason(
+                        &[SettingKey::AppsLight, SettingKey::SystemLight],
+                        false,
+                        None,
+                    ),
+                ))
                 .child(hairline())
-                .child(self.switch_row(
-                    "transparency",
-                    &self.tr("sw.transparency"),
-                    look.transparency,
-                    accent,
-                    cx,
-                    |p, v| p.look.transparency = v,
+                .child(self.guard(
+                    "g-transparency",
+                    self.switch_row(
+                        "transparency",
+                        &self.tr("sw.transparency"),
+                        look.transparency,
+                        accent,
+                        cx,
+                        |p, v| p.look.transparency = v,
+                    ),
+                    self.lock_reason(&[SettingKey::EnableTransparency], false, None),
                 ))
                 .child(hairline())
                 .child(self.switch_row(
@@ -403,23 +535,40 @@ impl VeneerApp {
                     |p, v| p.look.animations = v,
                 )),
             card(&self.tr("card.accent_placement"))
-                .child(self.switch_row(
-                    "acc-taskbar",
-                    &self.tr("sw.acc_taskbar"),
-                    look.accent_on_taskbar,
-                    accent,
-                    cx,
-                    |p, v| p.look.accent_on_taskbar = v,
+                .child(self.guard(
+                    "g-acc-taskbar",
+                    self.switch_row(
+                        "acc-taskbar",
+                        &self.tr("sw.acc_taskbar"),
+                        look.accent_on_taskbar,
+                        accent,
+                        cx,
+                        |p, v| p.look.accent_on_taskbar = v,
+                    ),
+                    self.lock_reason(
+                        &[SettingKey::ColorPrevalenceTaskbar],
+                        false,
+                        if look.system_mode == veneer_core::ThemeMode::Light {
+                            Some("ui.accent_dark_only")
+                        } else {
+                            None
+                        },
+                    ),
                 ))
                 .child(hairline())
-                .child(self.switch_row(
-                    "acc-title",
-                    &self.tr("sw.acc_title"),
-                    look.accent_on_title_bars,
-                    accent,
-                    cx,
-                    |p, v| p.look.accent_on_title_bars = v,
+                .child(self.guard(
+                    "g-acc-title",
+                    self.switch_row(
+                        "acc-title",
+                        &self.tr("sw.acc_title"),
+                        look.accent_on_title_bars,
+                        accent,
+                        cx,
+                        |p, v| p.look.accent_on_title_bars = v,
+                    ),
+                    self.lock_reason(&[SettingKey::ColorPrevalenceTitleBars], false, None),
                 )),
+            self.keep_card(accent, cx),
             div().flex().flex_row().child(
                 div()
                     .id("reset-preset")
@@ -441,6 +590,54 @@ impl VeneerApp {
                     .child(self.tr("ui.reset_preset")),
             ),
         ]
+    }
+
+    fn keep_card(&self, accent: Hsla, cx: &mut Context<Self>) -> Div {
+        let mut card = card(&self.tr("card.keep"));
+        for (i, (cat, id, key)) in [
+            (LockCategory::Wallpaper, "keep-wallpaper", "lock.wallpaper"),
+            (LockCategory::Colors, "keep-colors", "lock.colors"),
+            (LockCategory::Taskbar, "keep-taskbar", "lock.taskbar"),
+            (LockCategory::Effects, "keep-effects", "lock.effects"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if i > 0 {
+                card = card.child(hairline());
+            }
+            let on = self.settings.locked.contains(&cat);
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .min_h(px(36.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.))
+                            .text_color(theme::color(theme::TEXT))
+                            .child(self.tr(key)),
+                    )
+                    .child(Switch::new(id).checked(on).color(accent).on_change(
+                        cx.listener(move |this, v: &bool, _, cx| this.toggle_lock(cat, *v, cx)),
+                    )),
+            );
+        }
+        card.child(hairline())
+            .child(self.settings_switch(
+                "replace-slideshow",
+                self.tr("sw.replace_slideshow"),
+                self.settings.replace_slideshow,
+                accent,
+                cx,
+                |this, v, cx| this.set_replace_slideshow(v, cx),
+            ))
+            .child(div().pt(px(8.)).child(self.note("ui.keep_note")))
     }
 
     fn footer_button(

@@ -25,9 +25,44 @@ in code at your screen resolution; no third-party artwork is shipped.
 
 ## Status
 
-Milestone M0: the core library, the GPUI window and a mock backend. Nothing touches a real system
-yet; the Windows backend arrives in M1. Windows 11 only; Windows builds are verified by CI only so
-far. See `docs/plans/` for the roadmap.
+Milestone M1: the Windows backend (registry, taskbar auto-hide, animation flags, per-monitor wallpaper
+through `IDesktopWallpaper`), a "Keep mine" switch per category, a CLI and `veneer-probe`. Windows 11
+only. On macOS and Linux the app runs against an in-memory mock so the UI can be developed. Windows
+builds are checked by CI (`windows-latest`, and a Windows 11 ARM job); a few details still need
+confirming on a real PC, which is what `veneer-probe` is for. See `docs/plans/` for the roadmap.
+
+## Command line
+
+The same `veneer` executable; any argument means no window.
+
+```text
+veneer apply <preset-id> [--force]   apply a preset (uses your saved tweaks and Keep-mine choices)
+veneer restore                       back to how the PC was before Veneer
+veneer reset                         the Windows default look
+veneer status                        build, snapshot, marker, selected preset
+veneer --help
+```
+
+Output is one `[ok]`, `[skip]` or `[fail]` line per item. Exit code 0 done, 1 some item failed,
+2 could not run (unknown preset, original look lost without `--force`, Windows too old).
+
+## veneer-probe
+
+`veneer-probe.exe` (from the CI artifact) reads what Windows says about the settings Veneer touches.
+It changes nothing, except `live`, which flips a setting, asks what you saw and puts it back.
+
+```text
+veneer-probe        report: versions, registry values, taskbar, wallpaper, monitors
+veneer-probe diff   change something in Windows Settings, see which registry values moved
+veneer-probe live   try a few taskbar settings and answer y/n
+```
+
+Each run saves `veneer-probe-<date>-<time>.txt` next to where you ran it; send that file along.
+
+## Logs and diagnostics
+
+`%LOCALAPPDATA%\veneer\veneer.log` (emptied at start-up once it passes 1 MB). The bug button in the title
+bar copies app version, backend facts, settings, the last report and the end of the log to the clipboard.
 
 ## Build
 
@@ -38,7 +73,12 @@ cargo test --workspace
 cargo run -p veneer-app
 ```
 
-Set `VENEER_DATA_DIR` to keep settings and snapshots in a scratch folder while developing.
+Set `VENEER_DATA_DIR` to keep settings, snapshots and generated wallpapers in a scratch folder while
+developing; `VENEER_MOCK=1` forces the mock backend even on Windows.
+
+The system tests in `crates/veneer-win/tests` change the theme and put it back, so they do nothing
+unless `VENEER_SYSTEM_TESTS=1` is set. A plain `cargo test` on your PC leaves your theme alone.
+CI sets it.
 
 ## License
 

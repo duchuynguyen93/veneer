@@ -193,3 +193,32 @@ Output vừa in ra màn hình vừa ghi `veneer-probe-<yyyyMMdd-HHmmss>.txt` và
   (giả lập bằng Mock: thêm lệnh `VENEER_DEMO` `lost` đặt marker + xoá snapshot rồi Apply). Tự xem ảnh.
 - CI push lên `main` (orchestrator push; implementer chỉ commit local): orchestrator sẽ xem kết quả job Windows.
 - Ghi mục "Kết quả" cuối file này: API Windows đã dùng, chỗ còn nghi, chỗ lệch plan.
+
+## Kết quả
+
+**API Windows đã dùng** (crate `windows` 0.62, `windows-registry` 0.6): registry HKCU/HKLM qua `windows-registry`
+(`open/get_value/set_u32/set_string/set_bytes/remove_value`); `SHAppBarMessage(ABM_GETSTATE/SETSTATE)`;
+`SystemParametersInfoW` (`SPI_GET/SETCLIENTAREAANIMATION`, `SPI_GET/SETANIMATION`, `SPI_GETHIGHCONTRAST`);
+`SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG, 1000)` cho ImmersiveColorSet, TraySettings,
+WindowsThemeElement; COM `IDesktopWallpaper` (STA trên thread worker); `FindWindowW/PostMessageW(WM_USER+436)/
+TerminateProcess/CreateProcessW` cho restart Explorer; `SetProcessDpiAwarenessContext`; `AttachConsole`; `ShellExecuteW`.
+
+**Chỗ lệch / bổ sung so với plan**
+- `Backend::apply` nhận thêm `skip: &BTreeSet<SettingKey>` (key bị khoá hoặc protected, engine tự báo Skipped).
+- Trait thêm `notify_changed()` (engine gọi sau apply và restore; Windows broadcast ở đó) và `wallpaper_fallback_source()`
+  (TranscodedWallpaper để sao lưu khi file gốc mất). `keys_for` bị bỏ khỏi trait.
+- `WallpaperOriginal` thêm `per_monitor_backup` (bản sao từng màn) cùng `position`; `RestoreTarget` dùng chung cho backend.
+- `ApplyOptions { locked, replace_slideshow }` truyền vào `apply_preset`; `Settings.replace_slideshow` mới.
+- Reset to Windows default luôn thay slideshow/Spotlight (replace = true) và khi SnapshotLost thì xoá marker sau khi
+  chạy sạch (máy đã về mặc định, lần Apply sau chụp snapshot mới); plan không nói.
+- Marker được đặt lại ở mọi lần Apply có snapshot nếu đang tắt (thử lại nếu lần ghi trước lỗi). Restore xoá marker TRƯỚC khi xoá snapshot.
+- Diagnostics/probe dùng chung `veneer_win::diag` (dump registry, diff, timestamp, báo cáo).
+- Hộp thoại SnapshotLost và toast tự vẽ (không dùng modal gpui-kit vì cần Root). Lựa chọn Search 4 phương án xếp hai hàng.
+- Demo (`VENEER_DEMO`) thêm: `lost`, `caps:old|hc|protected`, `lock:<cat>`, `diag`.
+
+**Còn nghi, cần PC thật (xem `veneer-probe`)**
+- `DwmColorizationColor` ARGB 0xC4, `StartColorMenu` = shade 4, `AccentColorMenu`/`DwmAccentColor` ABGR: `veneer-probe diff` sau khi đổi màu nhấn trong Settings.
+- Khoá Spotlight (`DesktopSpotlight\Settings\EnabledState == 1`) và giá trị `SearchboxTaskbarMode` = 3 cho "icon + label".
+- Key nào cần restart Explorer / có hiện ngay sau broadcast: `veneer-probe live`.
+- `ABM_SETSTATE` có ăn mà không cần cửa sổ taskbar thật; ghi đọc lại AutoColorization (REG_SZ hay DWORD).
+- Danh sách protected (TaskbarDa, UCPD): phần Capabilities trong báo cáo probe.

@@ -5,7 +5,9 @@
 
 mod app;
 mod assets;
+mod cli;
 mod i18n;
+mod logging;
 mod theme;
 mod ui;
 
@@ -26,7 +28,14 @@ fn load_fonts(cx: &mut App) {
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    veneer_win::set_dpi_awareness();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        // The release exe is a GUI-subsystem program: borrow the parent's console to print.
+        veneer_win::attach_parent_console();
+        std::process::exit(cli::run(&args));
+    }
+    logging::init(&app::open_store());
 
     gpui_kit::application()
         .with_assets(assets::Assets)

@@ -8,15 +8,34 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::*;
 use veneer_core::{
     ApplyItem, ApplyItemKind, ApplyOptions, ApplyReport, Backend, BackendWorker, BarEdge, BarSpec,
-    CoreError, MockBackend, Outcome, Preset, PresetOverride, Reason, Settings, Store, presets,
+    Capabilities, CoreError, LockCategory, MockBackend, Outcome, Preset, PresetOverride, Reason,
+    Settings, Store, presets,
 };
 
-use crate::i18n::{Lang, t};
+use crate::i18n::{Lang, t, tf};
 use crate::theme;
 
 pub const PREVIEW_SIZE: (u32, u32) = (960, 540);
 
 pub type SharedBackend = Arc<BackendWorker>;
+
+/// `VENEER_DATA_DIR` puts everything in one folder (tests, screenshots); otherwise the
+/// per-user config and cache folders.
+pub fn open_store() -> Store {
+    match std::env::var_os("VENEER_DATA_DIR") {
+        Some(dir) => Store::new(std::path::PathBuf::from(dir)),
+        None => Store::standard(),
+    }
+}
+
+/// The Windows backend on Windows, the in-memory mock elsewhere or when `VENEER_MOCK=1`.
+/// Call it on the thread that will use the backend.
+pub fn make_backend() -> Box<dyn Backend> {
+    if std::env::var("VENEER_MOCK").is_ok_and(|v| v == "1") {
+        return Box::new(MockBackend::new());
+    }
+    veneer_win::new_backend().unwrap_or_else(|| Box::new(MockBackend::new()))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Knob {
@@ -163,6 +182,13 @@ pub struct VeneerApp {
     confirm_epoch: u32,
     /// The record of the original look is gone: the dialog asks what to do.
     pub snapshot_lost: bool,
+    /// What the backend reported at start-up; `None` until it answers.
+    pub caps: Option<Capabilities>,
+    /// Short confirmation ("Copied") shown at the bottom of the window.
+    pub toast: Option<&'static str>,
+    toast_epoch: u32,
+    /// The latest report as plain English lines, for diagnostics.
+    last_report: String,
     pub lang: Lang,
     pub tab: Tab,
     pub inspector_scroll: ScrollHandle,
@@ -182,10 +208,7 @@ fn failure_report(title_key: &'static str, title_name: Option<String>, e: CoreEr
 
 impl VeneerApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let store = std::env::var_os("VENEER_DATA_DIR")
-            .map(std::path::PathBuf::from)
-            .map(Store::new)
-            .unwrap_or_else(Store::standard);
+        let store = open_store();
         let settings = store.load_settings().unwrap_or_else(|e| {
             log::warn!("settings unreadable, using defaults: {e}");
             Settings::default()
@@ -196,10 +219,7 @@ impl VeneerApp {
             .as_ref()
             .and_then(|id| presets.iter().position(|p| &p.id == id))
             .unwrap_or(0);
-        let backend: SharedBackend = Arc::new(BackendWorker::spawn(
-            || Box::new(MockBackend::new()),
-            store.clone(),
-        ));
+        let backend: SharedBackend = Arc::new(BackendWorker::spawn(make_backend, store.clone()));
         let has_snapshot = store.original_snapshot().ok().flatten().is_some();
         let lang = settings
             .language
@@ -224,6 +244,10 @@ impl VeneerApp {
             confirm_reset: false,
             confirm_epoch: 0,
             snapshot_lost: false,
+            caps: None,
+            toast: None,
+            toast_epoch: 0,
+            last_report: String::new(),
             lang,
             tab: Tab::Look,
             inspector_scroll: ScrollHandle::new(),
@@ -240,6 +264,7 @@ impl VeneerApp {
         }
         theme::apply(cx, initial.look.accent);
         this.generate_previews(cx);
+        this.load_capabilities(cx);
         this.run_demo_script(window, cx);
         this
     }
@@ -429,6 +454,19 @@ impl VeneerApp {
                     Err(e) => failure_report(title_key, title_name, e),
                 };
                 let clean = report.counts().2 == 0;
+                this.last_report = format!(
+                    "{}\n{}",
+                    tf(
+                        Lang::En,
+                        report.title_key,
+                        &[("name", report.title_name.as_deref().unwrap_or(""))]
+                    ),
+                    crate::cli::report_lines(&ApplyReport {
+                        items: report.items.clone(),
+                        needs_explorer_restart: report.needs_restart,
+                    })
+                    .join("\n")
+                );
                 this.report = Some(report);
                 this.report_epoch += 1;
                 let epoch = this.report_epoch;
@@ -473,6 +511,15 @@ impl VeneerApp {
     }
 
     pub fn apply(&mut self, cx: &mut Context<Self>) {
+        self.apply_with(false, cx);
+    }
+
+    /// `force`: take the current look as the original although the record of it was lost.
+    pub fn apply_with(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.blocked_banner().is_some() {
+            return;
+        }
+        self.snapshot_lost = false;
         let preset = self.effective(self.selected);
         let name = preset.name.clone();
         let opts = self.apply_options();
@@ -481,15 +528,130 @@ impl VeneerApp {
             "ui.report.applied",
             Some(name),
             cx,
-            move |b, s| veneer_core::apply_preset(b, s, &preset, &opts),
+            move |b, s| {
+                if force {
+                    veneer_core::apply_preset_force_new_snapshot(b, s, &preset, &opts)
+                } else {
+                    veneer_core::apply_preset(b, s, &preset, &opts)
+                }
+            },
         );
     }
 
-    fn apply_options(&self) -> ApplyOptions {
-        ApplyOptions {
-            locked: self.settings.locked.clone(),
-            replace_slideshow: self.settings.replace_slideshow,
+    /// The reason Apply is locked, as a locale key.
+    pub fn blocked_banner(&self) -> Option<&'static str> {
+        let caps = self.caps.as_ref()?;
+        if !caps.supported() {
+            Some("ui.banner.unsupported")
+        } else if caps.high_contrast {
+            Some("ui.banner.contrast")
+        } else {
+            None
         }
+    }
+
+    pub fn is_protected(&self, keys: &[veneer_core::SettingKey]) -> bool {
+        self.caps
+            .as_ref()
+            .is_some_and(|c| keys.iter().any(|k| c.protected.contains(k)))
+    }
+
+    fn load_capabilities(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(caps) = backend.call(|b, _| b.capabilities()).await {
+                let _ = this.update(cx, |this, cx| {
+                    this.caps = Some(caps);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Unlock-able categories ("Keep mine").
+    pub fn toggle_lock(&mut self, cat: LockCategory, on: bool, cx: &mut Context<Self>) {
+        if on {
+            self.settings.locked.insert(cat);
+        } else {
+            self.settings.locked.remove(&cat);
+        }
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn set_replace_slideshow(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.replace_slideshow = on;
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn dismiss_lost(&mut self, cx: &mut Context<Self>) {
+        self.snapshot_lost = false;
+        cx.notify();
+    }
+
+    /// "Reset to Windows default" from the lost-snapshot dialog (the dialog was the confirmation).
+    pub fn reset_from_lost(&mut self, cx: &mut Context<Self>) {
+        self.snapshot_lost = false;
+        self.confirm_reset = true;
+        self.reset_windows(cx);
+    }
+
+    fn show_toast(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        self.toast = Some(key);
+        self.toast_epoch += 1;
+        let epoch = self.toast_epoch;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1800))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.toast_epoch == epoch {
+                    this.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Puts app version, backend facts, settings, the last report and the log tail on the
+    /// clipboard.
+    pub fn copy_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        let store = self.store.clone();
+        let last_report = self.last_report.clone();
+        cx.spawn(async move |this, cx| {
+            let facts = backend
+                .call(|b, _| (b.name(), b.capabilities(), b.monitors(), b.marker()))
+                .await
+                .ok();
+            let mut out = format!("Veneer {}\n", env!("CARGO_PKG_VERSION"));
+            match facts {
+                Some((name, caps, monitors, marker)) => {
+                    out += &format!("backend: {name}\ncapabilities: {caps:#?}\nmonitors: {monitors:#?}\nmarker: {marker}\n");
+                }
+                None => out += "backend: not answering\n",
+            }
+            out += &format!(
+                "snapshot exists: {}\n\n-- settings.json --\n{}\n\n-- last report --\n{}\n\n-- log (last 200 lines) --\n{}\n",
+                store.snapshot_exists(),
+                std::fs::read_to_string(store.dir.join("settings.json")).unwrap_or_default(),
+                last_report,
+                crate::logging::tail(&store, 200),
+            );
+            let _ = this.update(cx, |this, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(out));
+                this.show_toast("ui.copied", cx);
+            });
+        })
+        .detach();
+    }
+
+    fn apply_options(&self) -> ApplyOptions {
+        crate::cli::options(&self.settings)
     }
 
     pub fn restore(&mut self, cx: &mut Context<Self>) {
@@ -615,6 +777,44 @@ impl VeneerApp {
                             }
                         }
                         "apply" => this.apply(cx),
+                        "lost" => {
+                            // Pretend the snapshot file vanished: marker set, no snapshot.
+                            let backend = this.backend.clone();
+                            cx.spawn(async move |this, cx| {
+                                let _ = backend
+                                    .call(|b, s| {
+                                        let _ = b.set_marker(true);
+                                        let _ = s.clear_original_snapshot();
+                                    })
+                                    .await;
+                                let _ = this.update(cx, |this, cx| this.apply(cx));
+                            })
+                            .detach();
+                        }
+                        "caps" => {
+                            let mut caps = this.caps.clone().unwrap_or_default();
+                            caps.build = 26100;
+                            match arg {
+                                "old" => caps.build = 19045,
+                                "hc" => caps.high_contrast = true,
+                                "protected" => {
+                                    caps.protected.insert(veneer_core::SettingKey::TaskbarDa);
+                                }
+                                _ => {}
+                            }
+                            this.caps = Some(caps);
+                            cx.notify();
+                        }
+                        "lock" => {
+                            let cat = match arg {
+                                "wallpaper" => LockCategory::Wallpaper,
+                                "colors" => LockCategory::Colors,
+                                "taskbar" => LockCategory::Taskbar,
+                                _ => LockCategory::Effects,
+                            };
+                            this.toggle_lock(cat, true, cx);
+                        }
+                        "diag" => this.copy_diagnostics(cx),
                         "restore" => this.restore(cx),
                         "reset" => this.reset_windows(cx),
                         _ => {}
