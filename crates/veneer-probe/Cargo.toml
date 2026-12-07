@@ -1,0 +1,14 @@
+[package]
+name = "veneer-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "veneer-probe"
+path = "src/main.rs"
+
+[dependencies]
+veneer-core = { path = "../veneer-core" }
+veneer-win = { path = "../veneer-win" }
