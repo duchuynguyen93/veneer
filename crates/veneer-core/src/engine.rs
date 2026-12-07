@@ -1,5 +1,6 @@
 //! Orchestration: snapshot, generate the wallpaper, apply; and the way back.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -7,12 +8,29 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use image::ImageEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 
-use crate::backend::{ApplyReport, Backend};
+use crate::backend::{
+    ApplyItemKind, ApplyReport, Backend, MonitorInfo, Outcome, Reason, WallpaperPlan, build_report,
+    look_values,
+};
 use crate::error::CoreError;
 use crate::model::{Preset, SystemLook};
-use crate::snapshot::{Captured, SettingKey, Snapshot, WallpaperKind, WallpaperOriginal};
+use crate::snapshot::{
+    Captured, LockCategory, SettingKey, Snapshot, WallpaperKind, WallpaperOriginal,
+};
 use crate::store::Store;
 use crate::wallpaper::{self, WallpaperSpec};
+
+/// What the user asked for beyond the preset itself.
+#[derive(Clone, Debug, Default)]
+pub struct ApplyOptions {
+    /// "Keep mine": categories left untouched.
+    pub locked: BTreeSet<LockCategory>,
+    /// Replace a slideshow or Spotlight background too.
+    pub replace_slideshow: bool,
+}
+
+/// Size used when the backend cannot list monitors.
+const FALLBACK_SIZE: (u32, u32) = (2560, 1440);
 
 /// Renders the preset's wallpaper at `size` and writes it as PNG (fast compression: at 4K a
 /// noisy gradient would otherwise cost seconds).
@@ -40,22 +58,126 @@ pub fn write_wallpaper(
     Ok(())
 }
 
-/// Copies the current wallpaper file into `<dir>/backup/` and returns the copy's path.
-fn backup_wallpaper_file(store: &Store, src: &Path) -> Result<Option<String>, CoreError> {
-    if !src.is_file() {
-        return Ok(None);
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
+    h
+}
+
+/// `<preset-id>-<w>x<h>-<hash8>.png`, the hash covering the spec and the size, so the same
+/// look at the same size always maps to the same file.
+fn generated_name(id: &str, spec: &WallpaperSpec, size: (u32, u32)) -> Result<String, CoreError> {
+    let mut key = serde_json::to_vec(spec)?;
+    key.extend_from_slice(format!("|{}x{}", size.0, size.1).as_bytes());
+    let hash = fnv1a64(&key) as u32;
+    Ok(format!("{id}-{}x{}-{hash:08x}.png", size.0, size.1))
+}
+
+/// Whether `name` is `<id>-<w>x<h>-<8 hex>.png` (and not another preset whose id merely starts
+/// with `<id>-`).
+fn is_generated_for(name: &str, id: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix(id)
+        .and_then(|r| r.strip_prefix('-'))
+        .and_then(|r| r.strip_suffix(".png"))
+    else {
+        return false;
+    };
+    let mut parts = rest.splitn(2, 'x');
+    let (Some(w), Some(tail)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let Some((h, hash)) = tail.split_once('-') else {
+        return false;
+    };
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    digits(w) && digits(h) && hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Renders (unless the right file is already there) one PNG for `size`.
+fn ensure_generated(
+    store: &Store,
+    id: &str,
+    spec: &WallpaperSpec,
+    size: (u32, u32),
+) -> Result<PathBuf, CoreError> {
+    let path = store.wallpapers_dir().join(generated_name(id, spec, size)?);
+    if path.is_file() {
+        return Ok(path);
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    write_wallpaper(spec, size, &tmp)?;
+    fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+/// Deletes this preset's generated wallpapers that are not in `keep`.
+fn prune_generated(store: &Store, id: &str, keep: &[PathBuf]) {
+    let Ok(entries) = fs::read_dir(store.wallpapers_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if is_generated_for(&name.to_string_lossy(), id) && !keep.contains(&path) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Case- and separator-insensitive "is `path` inside `dir`" (Windows paths).
+fn is_inside(dir: &Path, path: &str) -> bool {
+    let norm = |s: &str| s.to_lowercase().replace('\\', "/");
+    let mut dir = norm(&dir.to_string_lossy());
+    if !dir.ends_with('/') {
+        dir.push('/');
+    }
+    norm(path).starts_with(&dir)
+}
+
+/// Copies one wallpaper file into `<dir>/backup/<name>.<ext>`; `None` when it is not a file.
+fn backup_file(store: &Store, src: &Path, name: &str) -> Result<Option<String>, CoreError> {
     let dir = store.backup_dir();
     // After a restore the system points at our backup copy; reuse it instead of copying a
     // file onto itself (which would truncate it).
-    if src.starts_with(&dir) {
+    if src.starts_with(&dir) && src.is_file() {
         return Ok(Some(src.display().to_string()));
+    }
+    if !src.is_file() {
+        return Ok(None);
     }
     fs::create_dir_all(&dir)?;
     let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("img");
-    let dst = dir.join(format!("wallpaper.{ext}"));
+    let dst = dir.join(format!("{name}.{ext}"));
     fs::copy(src, &dst)?;
     Ok(Some(dst.display().to_string()))
+}
+
+/// Backs up the wallpaper file(s) of a captured `Picture`: the single file, and each
+/// per-monitor file. When the original file is gone, Windows keeps a transcoded copy; the real
+/// backend adds that as the source before this runs.
+fn backup_wallpaper_files(
+    store: &Store,
+    original: &mut WallpaperOriginal,
+) -> Result<(), CoreError> {
+    let WallpaperKind::Picture { path, backup_copy } = &mut original.kind else {
+        return Ok(());
+    };
+    *backup_copy = backup_file(store, Path::new(path.as_str()), "wallpaper")?;
+    original.per_monitor_backup = Vec::new();
+    for (n, (_, p)) in original.per_monitor.iter().enumerate() {
+        original.per_monitor_backup.push(backup_file(
+            store,
+            Path::new(p.as_str()),
+            &format!("wallpaper-{n}"),
+        )?);
+    }
+    Ok(())
 }
 
 /// Capture-on-first-write: records the current value of every key in `keys` that the snapshot
@@ -85,12 +207,8 @@ pub fn capture_before_write(
     }
     if wallpaper && snap.wallpaper.is_none() {
         let mut original = backend.read_wallpaper();
-        if let Captured::Value(WallpaperOriginal {
-            kind: WallpaperKind::Picture { path, backup_copy },
-            ..
-        }) = &mut original
-        {
-            *backup_copy = backup_wallpaper_file(store, Path::new(path.as_str()))?;
+        if let Captured::Value(w) = &mut original {
+            backup_wallpaper_files(store, w)?;
         }
         snap.wallpaper = Some(original);
         changed = true;
@@ -101,12 +219,120 @@ pub fn capture_before_write(
     Ok(changed)
 }
 
+/// True when there is no snapshot file but Veneer has evidently changed this PC before: the
+/// marker is set, or the current wallpaper is one of our generated files.
+fn snapshot_lost(backend: &dyn Backend, store: &Store) -> bool {
+    if store.snapshot_exists() {
+        return false;
+    }
+    if backend.marker() {
+        return true;
+    }
+    let dir = store.wallpapers_dir();
+    match backend.read_wallpaper() {
+        Captured::Value(w) => {
+            let mut paths: Vec<&str> = w.per_monitor.iter().map(|(_, p)| p.as_str()).collect();
+            if let WallpaperKind::Picture { path, .. } = &w.kind {
+                paths.push(path);
+            }
+            paths.into_iter().any(|p| is_inside(&dir, p))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the wallpaper the user had before Veneer is a slideshow or Spotlight.
+fn original_is_dynamic(backend: &dyn Backend, snap: Option<&Snapshot>) -> bool {
+    let original = match snap.and_then(|s| s.wallpaper.clone()) {
+        Some(c) => c,
+        None => backend.read_wallpaper(),
+    };
+    matches!(
+        original,
+        Captured::Value(WallpaperOriginal {
+            kind: WallpaperKind::Slideshow | WallpaperKind::Spotlight,
+            ..
+        })
+    )
+}
+
+fn plan_wallpaper(
+    backend: &dyn Backend,
+    store: &Store,
+    id: &str,
+    look: &SystemLook,
+    locked: &BTreeSet<LockCategory>,
+    replace_slideshow: bool,
+) -> Result<WallpaperPlan, CoreError> {
+    if locked.contains(&LockCategory::Wallpaper) {
+        return Ok(WallpaperPlan::Keep(Reason::new(Reason::LOCKED)));
+    }
+    if !replace_slideshow && original_is_dynamic(backend, store.original_snapshot()?.as_ref()) {
+        return Ok(WallpaperPlan::Keep(Reason::new(
+            Reason::WALLPAPER_SLIDESHOW,
+        )));
+    }
+    // An existing file is applied as is; anything else is generated at each screen's size.
+    let spec = match &look.wallpaper {
+        WallpaperSpec::File { path } => {
+            let p = PathBuf::from(path);
+            return Ok(if p.is_file() {
+                WallpaperPlan::Same(p)
+            } else {
+                WallpaperPlan::Keep(Reason::new(Reason::WALLPAPER_MISSING))
+            });
+        }
+        spec => spec,
+    };
+    let monitors: Vec<MonitorInfo> = backend.monitors();
+    let plan = if monitors.is_empty() {
+        WallpaperPlan::Same(ensure_generated(store, id, spec, FALLBACK_SIZE)?)
+    } else {
+        let mut per = Vec::new();
+        for m in &monitors {
+            per.push((
+                m.id.clone(),
+                ensure_generated(store, id, spec, (m.width.max(1), m.height.max(1)))?,
+            ));
+        }
+        WallpaperPlan::PerMonitor(per)
+    };
+    let used: Vec<PathBuf> = match &plan {
+        WallpaperPlan::Same(p) => vec![p.clone()],
+        WallpaperPlan::PerMonitor(l) => l.iter().map(|(_, p)| p.clone()).collect(),
+        WallpaperPlan::Keep(_) => Vec::new(),
+    };
+    prune_generated(store, id, &used);
+    Ok(plan)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Normal,
+    /// The user accepted the current look as the original.
+    Force,
+    /// "Reset to Windows default": ignores locks, runs even when the snapshot is lost.
+    Reset,
+}
+
 pub fn apply_preset(
     backend: &mut dyn Backend,
     store: &Store,
     preset: &Preset,
+    opts: &ApplyOptions,
 ) -> Result<ApplyReport, CoreError> {
-    apply_look(backend, store, &preset.id, &preset.look)
+    apply_look(backend, store, &preset.id, &preset.look, opts, Mode::Normal)
+}
+
+/// Like [`apply_preset`], but when the snapshot is lost it takes the current look as the new
+/// original instead of refusing.
+pub fn apply_preset_force_new_snapshot(
+    backend: &mut dyn Backend,
+    store: &Store,
+    preset: &Preset,
+    opts: &ApplyOptions,
+) -> Result<ApplyReport, CoreError> {
+    apply_look(backend, store, &preset.id, &preset.look, opts, Mode::Force)
 }
 
 fn apply_look(
@@ -114,26 +340,78 @@ fn apply_look(
     store: &Store,
     id: &str,
     look: &SystemLook,
+    opts: &ApplyOptions,
+    mode: Mode,
 ) -> Result<ApplyReport, CoreError> {
-    // An existing file is applied as is; anything else is generated at screen size.
-    let wallpaper: Option<PathBuf> = match &look.wallpaper {
-        WallpaperSpec::File { path } => {
-            let p = PathBuf::from(path);
-            p.is_file().then_some(p)
-        }
-        spec => {
-            let png = store.wallpaper_path(id);
-            write_wallpaper(spec, backend.screen_size(), &png)?;
-            Some(png)
-        }
+    let lost = mode != Mode::Force && snapshot_lost(backend, store);
+    if lost && mode == Mode::Normal {
+        return Err(CoreError::SnapshotLost);
+    }
+    let (locked, replace_slideshow) = match mode {
+        Mode::Reset => (BTreeSet::new(), true),
+        _ => (opts.locked.clone(), opts.replace_slideshow),
     };
-    let keys = backend.keys_for(look);
-    capture_before_write(backend, store, &keys, wallpaper.is_some())?;
-    Ok(backend.apply(look, wallpaper.as_deref()))
+    let caps = backend.capabilities();
+
+    // Keys that are not written: locked by the user, or refused by Windows.
+    let mut extra: Vec<(ApplyItemKind, Outcome)> = Vec::new();
+    let mut skip = BTreeSet::new();
+    let mut keys = Vec::new();
+    for (key, _) in look_values(look) {
+        if locked.contains(&key.category()) {
+            extra.push((
+                key.item_kind(),
+                Outcome::Skipped(Reason::new(Reason::LOCKED)),
+            ));
+            skip.insert(key);
+        } else if caps.protected.contains(&key) {
+            extra.push((
+                key.item_kind(),
+                Outcome::Skipped(Reason::new(Reason::PROTECTED)),
+            ));
+            skip.insert(key);
+        } else {
+            keys.push(key);
+        }
+    }
+
+    let plan = plan_wallpaper(backend, store, id, look, &locked, replace_slideshow)?;
+    if lost {
+        extra.push((
+            ApplyItemKind::Snapshot,
+            Outcome::Skipped(Reason::new(Reason::SNAPSHOT_LOST)),
+        ));
+    } else {
+        let writes_wallpaper = !matches!(plan, WallpaperPlan::Keep(_));
+        capture_before_write(backend, store, &keys, writes_wallpaper)?;
+        // Set on every apply that has a snapshot, so a marker write that failed earlier is
+        // retried.
+        if store.snapshot_exists() && !backend.marker() {
+            backend.set_marker(true)?;
+        }
+    }
+
+    let report = backend.apply(look, &skip, &plan);
+    let needs_restart = report.needs_explorer_restart;
+    let clean = !report.has_failures();
+    let report = build_report(
+        report
+            .items
+            .into_iter()
+            .map(|i| (i.item, i.outcome))
+            .chain(extra),
+        needs_restart,
+    );
+    if lost && clean {
+        // The PC now has the factory look, so the next apply may take a fresh snapshot of it.
+        backend.set_marker(false)?;
+    }
+    Ok(report)
 }
 
 /// "Reset to Windows default": captures originals first (so Restore still works), then applies
-/// the factory look. Needs no prior snapshot of its own.
+/// the factory look. Needs no prior snapshot of its own; when the snapshot was lost it still
+/// runs, captures nothing and says so in the report.
 pub fn reset_to_windows_default(
     backend: &mut dyn Backend,
     store: &Store,
@@ -143,11 +421,13 @@ pub fn reset_to_windows_default(
         store,
         "windows-default",
         &SystemLook::windows_default(),
+        &ApplyOptions::default(),
+        Mode::Reset,
     )
 }
 
 /// `Ok(None)` when there is nothing to restore. The snapshot is deleted only if every item
-/// succeeded, so a partial restore can be retried.
+/// succeeded, so a partial restore can be retried. Ignores "Keep mine".
 pub fn restore_original(
     backend: &mut dyn Backend,
     store: &Store,
@@ -157,6 +437,8 @@ pub fn restore_original(
     };
     let report = backend.restore(&snap);
     if !report.has_failures() {
+        // Marker first: if it cannot be cleared the snapshot stays and Restore can be retried.
+        backend.set_marker(false)?;
         // The wallpaper backup stays on disk: the system may now point at it.
         store.clear_original_snapshot()?;
     }
@@ -166,10 +448,38 @@ pub fn restore_original(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{MockBackend, Outcome, Reason};
+    use crate::backend::{Capabilities, MockBackend, Outcome, Reason};
+    use crate::model::SearchMode;
     use crate::model::SystemLook;
     use crate::presets::builtin;
     use crate::snapshot::SettingValue;
+
+    fn generated_files(store: &Store, id: &str) -> usize {
+        fs::read_dir(store.wallpapers_dir())
+            .map(|d| {
+                d.flatten()
+                    .filter(|e| is_generated_for(&e.file_name().to_string_lossy(), id))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn two_monitors(b: &mut MockBackend) {
+        b.set_monitors(vec![
+            MonitorInfo {
+                id: "m1".into(),
+                width: 1920,
+                height: 1080,
+                primary: true,
+            },
+            MonitorInfo {
+                id: "m2".into(),
+                width: 1280,
+                height: 1024,
+                primary: false,
+            },
+        ]);
+    }
 
     fn setup() -> (tempfile::TempDir, Store, MockBackend, Vec<Preset>) {
         let tmp = tempfile::tempdir().unwrap();
@@ -188,7 +498,7 @@ mod tests {
         let original = backend.state().clone();
         assert!(store.original_snapshot().unwrap().is_none());
 
-        apply_preset(&mut backend, &store, &presets[0]).unwrap();
+        apply_preset(&mut backend, &store, &presets[0], &ApplyOptions::default()).unwrap();
         let first = store.original_snapshot().unwrap().expect("snapshot");
         assert_eq!(first.schema_version, 1);
         assert_eq!(first.settings.len(), 18);
@@ -206,21 +516,21 @@ mod tests {
         assert_eq!(fs::read(&backup).unwrap(), b"original wallpaper bytes");
         assert_ne!(backend.state(), &original);
 
-        apply_preset(&mut backend, &store, &presets[1]).unwrap();
+        apply_preset(&mut backend, &store, &presets[1], &ApplyOptions::default()).unwrap();
         let second = store.original_snapshot().unwrap().unwrap();
         assert_eq!(
             first, second,
             "second apply must not overwrite the snapshot"
         );
-        assert!(store.wallpaper_path("overclock").is_file());
+        assert!(generated_files(&store, "overclock") >= 1);
     }
 
     #[test]
     fn restore_returns_to_original_and_clears_snapshot() {
         let (_tmp, store, mut backend, presets) = setup();
         let original = backend.state().clone();
-        apply_preset(&mut backend, &store, &presets[2]).unwrap();
-        apply_preset(&mut backend, &store, &presets[4]).unwrap();
+        apply_preset(&mut backend, &store, &presets[2], &ApplyOptions::default()).unwrap();
+        apply_preset(&mut backend, &store, &presets[4], &ApplyOptions::default()).unwrap();
 
         let report = restore_original(&mut backend, &store)
             .unwrap()
@@ -230,7 +540,7 @@ mod tests {
         assert!(store.original_snapshot().unwrap().is_none());
 
         // A later apply snapshots afresh.
-        apply_preset(&mut backend, &store, &presets[3]).unwrap();
+        apply_preset(&mut backend, &store, &presets[3], &ApplyOptions::default()).unwrap();
         assert!(store.original_snapshot().unwrap().is_some());
     }
 
@@ -245,7 +555,7 @@ mod tests {
         let (_tmp, store, mut backend, presets) = setup();
         backend.set_setting(SettingKey::TaskbarDa, Captured::Absent);
         let original = backend.state().clone();
-        apply_preset(&mut backend, &store, &presets[0]).unwrap();
+        apply_preset(&mut backend, &store, &presets[0], &ApplyOptions::default()).unwrap();
         assert!(matches!(
             backend.read(SettingKey::TaskbarDa),
             Captured::Value(_)
@@ -262,7 +572,7 @@ mod tests {
             SettingKey::SearchMode,
             Captured::Unreadable("access denied".into()),
         );
-        apply_preset(&mut backend, &store, &presets[0]).unwrap();
+        apply_preset(&mut backend, &store, &presets[0], &ApplyOptions::default()).unwrap();
         let after_apply = backend.read(SettingKey::SearchMode);
         assert!(matches!(after_apply, Captured::Value(_)));
 
@@ -285,7 +595,7 @@ mod tests {
     #[test]
     fn partial_failure_keeps_snapshot() {
         let (_tmp, store, mut backend, presets) = setup();
-        apply_preset(&mut backend, &store, &presets[1]).unwrap();
+        apply_preset(&mut backend, &store, &presets[1], &ApplyOptions::default()).unwrap();
         backend.fail_writes(SettingKey::TaskbarAl);
         let report = restore_original(&mut backend, &store).unwrap().unwrap();
         assert!(report.has_failures());
@@ -345,7 +655,7 @@ mod tests {
     #[test]
     fn reapply_after_restore_does_not_clobber_backup() {
         let (_tmp, store, mut backend, presets) = setup();
-        apply_preset(&mut backend, &store, &presets[0]).unwrap();
+        apply_preset(&mut backend, &store, &presets[0], &ApplyOptions::default()).unwrap();
         let snap = store.original_snapshot().unwrap().unwrap();
         let Some(Captured::Value(WallpaperOriginal {
             kind:
@@ -361,14 +671,15 @@ mod tests {
         // Simulate the system pointing at the backup after a restore.
         backend.set_wallpaper_file(Path::new(&backup));
         store.clear_original_snapshot().unwrap();
-        apply_preset(&mut backend, &store, &presets[1]).unwrap();
+        backend.set_marker(false).unwrap();
+        apply_preset(&mut backend, &store, &presets[1], &ApplyOptions::default()).unwrap();
         assert_eq!(fs::read(&backup).unwrap(), b"original wallpaper bytes");
     }
 
     #[test]
     fn reset_to_windows_default_snapshots_and_restores() {
         let (_tmp, store, mut backend, presets) = setup();
-        apply_preset(&mut backend, &store, &presets[1]).unwrap();
+        apply_preset(&mut backend, &store, &presets[1], &ApplyOptions::default()).unwrap();
         restore_original(&mut backend, &store).unwrap();
         let original = backend.state().clone();
         assert!(store.original_snapshot().unwrap().is_none());
@@ -379,7 +690,7 @@ mod tests {
         let d = SystemLook::windows_default();
         let expect: std::collections::BTreeMap<_, _> = crate::look_values(&d)
             .into_iter()
-            .map(|(k, v)| (k, Captured::Value(v)))
+            .map(|(k, v)| (k, Captured::Value(v.normalized())))
             .collect();
         assert_eq!(backend.state().settings, expect);
         // The Windows wallpaper does not exist on the test machine: kept, reported as skipped.
@@ -394,7 +705,7 @@ mod tests {
     #[test]
     fn reset_keeps_existing_snapshot() {
         let (_tmp, store, mut backend, presets) = setup();
-        apply_preset(&mut backend, &store, &presets[0]).unwrap();
+        apply_preset(&mut backend, &store, &presets[0], &ApplyOptions::default()).unwrap();
         let first = store.original_snapshot().unwrap();
         reset_to_windows_default(&mut backend, &store).unwrap();
         assert_eq!(store.original_snapshot().unwrap(), first);
@@ -404,7 +715,7 @@ mod tests {
     fn snapshot_json_round_trip_and_version_gate() {
         let (_tmp, store, mut backend, presets) = setup();
         backend.set_setting(SettingKey::MinAnimate, Captured::Unreadable("x".into()));
-        apply_preset(&mut backend, &store, &presets[0]).unwrap();
+        apply_preset(&mut backend, &store, &presets[0], &ApplyOptions::default()).unwrap();
         let snap = store.original_snapshot().unwrap().unwrap();
         let json = serde_json::to_string(&snap).unwrap();
         assert_eq!(serde_json::from_str::<Snapshot>(&json).unwrap(), snap);
@@ -471,12 +782,349 @@ mod tests {
         let expect: std::collections::BTreeMap<_, _> =
             crate::look_values(&SystemLook::windows_default())
                 .into_iter()
-                .map(|(k, v)| (k, Captured::Value(v)))
+                .map(|(k, v)| (k, Captured::Value(v.normalized())))
                 .collect();
         assert_eq!(mock.state().settings, expect);
         assert_eq!(
             mock.read(SettingKey::SearchMode),
             Captured::Value(SettingValue::Dword(2))
         );
+    }
+
+    fn item(report: &ApplyReport, kind: ApplyItemKind) -> &Outcome {
+        &report
+            .items
+            .iter()
+            .find(|i| i.item == kind)
+            .unwrap()
+            .outcome
+    }
+
+    fn skipped_with(o: &Outcome, key: &str) -> bool {
+        matches!(o, Outcome::Skipped(r) if r.key == key)
+    }
+
+    fn preset_with(f: impl FnOnce(&mut Preset)) -> Preset {
+        let mut p = builtin()[0].clone();
+        f(&mut p);
+        p
+    }
+
+    #[test]
+    fn colorization_color_is_argb_and_start_menu_uses_shade_4() {
+        let look = &builtin()[1].look; // overclock, #FF2D55
+        let values: std::collections::BTreeMap<_, _> =
+            crate::look_values(look).into_iter().collect();
+        assert_eq!(
+            values[&SettingKey::DwmColorizationColor],
+            SettingValue::Dword(0xC4FF2D55)
+        );
+        assert_eq!(
+            values[&SettingKey::DwmAccentColor],
+            SettingValue::Dword(0xFF552DFF)
+        );
+        let palette = crate::accent_palette(look.accent);
+        assert_eq!(
+            values[&SettingKey::StartColorMenu],
+            SettingValue::Dword(crate::to_abgr(palette[4], 0xFF))
+        );
+        assert_eq!(values[&SettingKey::AutoColorization], SettingValue::Auto(0));
+    }
+
+    #[test]
+    fn search_mode_icon_label_round_trips() {
+        assert_eq!(
+            serde_json::to_string(&SearchMode::IconLabel).unwrap(),
+            "\"icon-label\""
+        );
+        assert_eq!(
+            serde_json::from_str::<SearchMode>("\"icon-label\"").unwrap(),
+            SearchMode::IconLabel
+        );
+        let (_tmp, store, mut backend, _) = setup();
+        let p = preset_with(|p| p.look.search = SearchMode::IconLabel);
+        apply_preset(&mut backend, &store, &p, &ApplyOptions::default()).unwrap();
+        assert_eq!(
+            backend.read(SettingKey::SearchMode),
+            Captured::Value(SettingValue::Dword(3))
+        );
+    }
+
+    #[test]
+    fn explorer_restart_is_never_requested() {
+        let (_tmp, store, mut backend, presets) = setup();
+        let r = apply_preset(&mut backend, &store, &presets[0], &ApplyOptions::default()).unwrap();
+        assert!(!r.needs_explorer_restart);
+    }
+
+    #[test]
+    fn per_monitor_wallpapers_one_file_per_distinct_size() {
+        let (_tmp, store, mut backend, presets) = setup();
+        two_monitors(&mut backend);
+        apply_preset(&mut backend, &store, &presets[1], &ApplyOptions::default()).unwrap();
+        assert_eq!(generated_files(&store, "overclock"), 2);
+        let Captured::Value(w) = backend.read_wallpaper() else {
+            panic!()
+        };
+        assert_eq!(w.per_monitor.len(), 2);
+        assert_ne!(w.per_monitor[0].1, w.per_monitor[1].1);
+        for (_, p) in &w.per_monitor {
+            let img = image::open(p).unwrap();
+            assert!(matches!(img.width(), 1920 | 1280));
+        }
+
+        // Two monitors of the same size share one file.
+        let (_tmp2, store2, mut backend2, presets2) = setup();
+        two_monitors(&mut backend2);
+        let mut mons = backend2.monitors();
+        mons[1].width = 1920;
+        mons[1].height = 1080;
+        backend2.set_monitors(mons);
+        apply_preset(
+            &mut backend2,
+            &store2,
+            &presets2[1],
+            &ApplyOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(generated_files(&store2, "overclock"), 1);
+    }
+
+    #[test]
+    fn no_monitors_means_one_2560x1440_file() {
+        let (_tmp, store, mut backend, presets) = setup();
+        apply_preset(&mut backend, &store, &presets[1], &ApplyOptions::default()).unwrap();
+        let Captured::Value(w) = backend.read_wallpaper() else {
+            panic!()
+        };
+        let WallpaperKind::Picture { path, .. } = w.kind else {
+            panic!()
+        };
+        assert_eq!(image::image_dimensions(path).unwrap(), (2560, 1440));
+    }
+
+    #[test]
+    fn unchanged_wallpaper_is_not_rendered_again_and_old_ones_go() {
+        let (_tmp, store, mut backend, presets) = setup();
+        apply_preset(&mut backend, &store, &presets[1], &ApplyOptions::default()).unwrap();
+        let dir = store.wallpapers_dir();
+        let file = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        // Tamper with the file: a second apply must keep it (same hash), not render again.
+        fs::write(&file, b"marker").unwrap();
+        apply_preset(&mut backend, &store, &presets[1], &ApplyOptions::default()).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"marker");
+
+        // A different size gives a new file and the stale one is deleted.
+        backend.set_monitors(vec![MonitorInfo {
+            id: "m".into(),
+            width: 800,
+            height: 600,
+            primary: true,
+        }]);
+        apply_preset(&mut backend, &store, &presets[1], &ApplyOptions::default()).unwrap();
+        assert!(!file.exists());
+        assert_eq!(generated_files(&store, "overclock"), 1);
+
+        // Another preset's files, even with a longer id sharing the prefix, are left alone.
+        fs::write(dir.join("overclock-extra-800x600-0123abcd.png"), b"x").unwrap();
+        apply_preset(&mut backend, &store, &presets[1], &ApplyOptions::default()).unwrap();
+        assert!(dir.join("overclock-extra-800x600-0123abcd.png").exists());
+    }
+
+    #[test]
+    fn slideshow_original_keeps_the_wallpaper_unless_replaced() {
+        for kind in [WallpaperKind::Slideshow, WallpaperKind::Spotlight] {
+            let (_tmp, store, mut backend, presets) = setup();
+            backend.set_wallpaper_kind(kind);
+            let r =
+                apply_preset(&mut backend, &store, &presets[1], &ApplyOptions::default()).unwrap();
+            assert!(skipped_with(
+                item(&r, ApplyItemKind::Wallpaper),
+                Reason::WALLPAPER_SLIDESHOW
+            ));
+            assert_eq!(generated_files(&store, "overclock"), 0);
+            assert!(
+                store
+                    .original_snapshot()
+                    .unwrap()
+                    .unwrap()
+                    .wallpaper
+                    .is_none()
+            );
+
+            let opts = ApplyOptions {
+                replace_slideshow: true,
+                ..Default::default()
+            };
+            let r = apply_preset(&mut backend, &store, &presets[1], &opts).unwrap();
+            assert_eq!(item(&r, ApplyItemKind::Wallpaper), &Outcome::Ok);
+        }
+    }
+
+    #[test]
+    fn marker_without_snapshot_is_snapshot_lost_and_force_recovers() {
+        let (_tmp, store, mut backend, presets) = setup();
+        let opts = ApplyOptions::default();
+        apply_preset(&mut backend, &store, &presets[1], &opts).unwrap();
+        assert!(backend.marker(), "first capture sets the marker");
+        // The snapshot file disappears (reinstall, cleaned profile).
+        store.clear_original_snapshot().unwrap();
+
+        let err = apply_preset(&mut backend, &store, &presets[2], &opts).unwrap_err();
+        assert!(matches!(err, CoreError::SnapshotLost));
+        assert!(
+            store.original_snapshot().unwrap().is_none(),
+            "nothing captured"
+        );
+
+        let r = apply_preset_force_new_snapshot(&mut backend, &store, &presets[2], &opts).unwrap();
+        assert!(!r.has_failures());
+        assert!(store.original_snapshot().unwrap().is_some());
+        assert!(backend.marker());
+    }
+
+    #[test]
+    fn our_own_wallpaper_without_marker_also_counts_as_lost() {
+        let (_tmp, store, mut backend, presets) = setup();
+        apply_preset(&mut backend, &store, &presets[1], &ApplyOptions::default()).unwrap();
+        store.clear_original_snapshot().unwrap();
+        backend.set_marker(false).unwrap();
+        let err =
+            apply_preset(&mut backend, &store, &presets[2], &ApplyOptions::default()).unwrap_err();
+        assert!(matches!(err, CoreError::SnapshotLost));
+    }
+
+    #[test]
+    fn full_restore_clears_the_marker_partial_does_not() {
+        let (_tmp, store, mut backend, presets) = setup();
+        apply_preset(&mut backend, &store, &presets[1], &ApplyOptions::default()).unwrap();
+        backend.fail_writes(SettingKey::TaskbarAl);
+        restore_original(&mut backend, &store).unwrap();
+        assert!(backend.marker());
+        backend.heal_writes();
+        restore_original(&mut backend, &store).unwrap();
+        assert!(!backend.marker());
+        // After a clean restore the next apply is a fresh start, not "lost".
+        apply_preset(&mut backend, &store, &presets[2], &ApplyOptions::default()).unwrap();
+    }
+
+    #[test]
+    fn reset_runs_when_the_snapshot_is_lost_and_says_so() {
+        let (_tmp, store, mut backend, presets) = setup();
+        apply_preset(&mut backend, &store, &presets[1], &ApplyOptions::default()).unwrap();
+        store.clear_original_snapshot().unwrap();
+        let r = reset_to_windows_default(&mut backend, &store).unwrap();
+        assert!(!r.has_failures());
+        assert!(skipped_with(
+            item(&r, ApplyItemKind::Snapshot),
+            Reason::SNAPSHOT_LOST
+        ));
+        assert!(store.original_snapshot().unwrap().is_none());
+        assert_eq!(
+            backend.read(SettingKey::AppsLight),
+            Captured::Value(SettingValue::Dword(1))
+        );
+        assert!(
+            !backend.marker(),
+            "factory look reached: next apply may capture"
+        );
+    }
+
+    #[test]
+    fn locked_categories_are_neither_captured_nor_applied() {
+        let (_tmp, store, mut backend, presets) = setup();
+        let before = backend.state().clone();
+        let opts = ApplyOptions {
+            locked: [LockCategory::Wallpaper, LockCategory::Taskbar].into(),
+            ..Default::default()
+        };
+        // Orchard differs from the default in several taskbar keys.
+        let r = apply_preset(&mut backend, &store, &presets[1], &opts).unwrap();
+        let snap = store.original_snapshot().unwrap().unwrap();
+        assert!(snap.wallpaper.is_none());
+        for key in snap.settings.keys() {
+            assert!(!opts.locked.contains(&key.category()), "{key:?} captured");
+        }
+        for key in [
+            SettingKey::TaskbarAl,
+            SettingKey::SearchMode,
+            SettingKey::TaskbarDa,
+            SettingKey::ShowTaskView,
+            SettingKey::TaskbarAutohide,
+        ] {
+            assert_eq!(backend.read(key), before.settings[&key], "{key:?} changed");
+        }
+        assert_eq!(backend.state().wallpaper, before.wallpaper);
+        assert_ne!(
+            backend.read(SettingKey::AppsLight),
+            before.settings[&SettingKey::AppsLight]
+        );
+        assert!(skipped_with(
+            item(&r, ApplyItemKind::Wallpaper),
+            Reason::LOCKED
+        ));
+        assert!(skipped_with(
+            item(&r, ApplyItemKind::TaskbarAlign),
+            Reason::LOCKED
+        ));
+        assert_eq!(item(&r, ApplyItemKind::ThemeMode), &Outcome::Ok);
+    }
+
+    #[test]
+    fn locks_do_not_stop_restore_or_reset() {
+        let (_tmp, store, mut backend, presets) = setup();
+        let original = backend.state().clone();
+        apply_preset(&mut backend, &store, &presets[1], &ApplyOptions::default()).unwrap();
+        restore_original(&mut backend, &store).unwrap();
+        assert_eq!(backend.state(), &original);
+
+        let r = reset_to_windows_default(&mut backend, &store).unwrap();
+        assert!(
+            !r.items
+                .iter()
+                .any(|i| matches!(&i.outcome, Outcome::Skipped(r) if r.key == Reason::LOCKED))
+        );
+    }
+
+    #[test]
+    fn protected_keys_are_skipped_not_written() {
+        let (_tmp, store, mut backend, presets) = setup();
+        backend.set_capabilities(Capabilities {
+            build: 26100,
+            protected: [SettingKey::TaskbarDa].into(),
+            ..Default::default()
+        });
+        let before = backend.read(SettingKey::TaskbarDa);
+        let r = apply_preset(&mut backend, &store, &presets[0], &ApplyOptions::default()).unwrap();
+        assert!(skipped_with(
+            item(&r, ApplyItemKind::Widgets),
+            Reason::PROTECTED
+        ));
+        assert_eq!(backend.read(SettingKey::TaskbarDa), before);
+        let snap = store.original_snapshot().unwrap().unwrap();
+        assert!(!snap.settings.contains_key(&SettingKey::TaskbarDa));
+    }
+
+    #[test]
+    fn capabilities_support_check() {
+        assert!(!Capabilities::default().supported());
+        assert!(
+            Capabilities {
+                build: 22000,
+                ..Default::default()
+            }
+            .supported()
+        );
+    }
+
+    #[test]
+    fn settings_locks_survive_json() {
+        use crate::store::Settings;
+        let mut s = Settings::default();
+        s.locked.insert(LockCategory::Effects);
+        s.replace_slideshow = true;
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"effects\""));
+        assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), s);
     }
 }

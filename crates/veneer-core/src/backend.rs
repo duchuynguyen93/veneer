@@ -2,9 +2,9 @@
 //! "system" in memory for the UI and for tests.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::accent::{accent_palette, palette_bytes, to_abgr};
+use crate::accent::{accent_palette, palette_bytes, to_abgr, to_argb};
 use crate::error::BackendError;
 use crate::model::{SearchMode, SystemLook, TaskbarAlign, ThemeMode};
 use crate::snapshot::{
@@ -26,6 +26,14 @@ impl Reason {
     /// The value could not be read when the snapshot was taken, so it is left as is.
     pub const UNREADABLE: &'static str = "reason.unreadable";
     pub const WALLPAPER_ABSENT: &'static str = "reason.wallpaper_absent";
+    /// The user keeps this category ("Keep mine").
+    pub const LOCKED: &'static str = "reason.locked";
+    /// Windows refuses writes to this value (policy or protection).
+    pub const PROTECTED: &'static str = "reason.protected";
+    /// The record of the original look is gone; nothing was captured.
+    pub const SNAPSHOT_LOST: &'static str = "reason.snapshot_lost";
+    /// The wallpaper is a slideshow or Spotlight and the user did not ask to replace it.
+    pub const WALLPAPER_SLIDESHOW: &'static str = "reason.wallpaper_slideshow";
 
     pub fn new(key: &'static str) -> Self {
         Reason { key, detail: None }
@@ -127,10 +135,53 @@ impl ApplyReport {
     }
 }
 
+/// One display, in physical pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorInfo {
+    /// Backend-specific identifier (a device path on Windows).
+    pub id: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+/// What `apply` does with the wallpaper.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WallpaperPlan {
+    /// Leave the wallpaper alone; reported as skipped with this reason.
+    Keep(Reason),
+    /// One file on every monitor.
+    Same(PathBuf),
+    /// `(monitor id, file)` for each monitor.
+    PerMonitor(Vec<(String, PathBuf)>),
+}
+
+/// What this machine lets Veneer do. Probed once per backend.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    pub build: u32,
+    pub ubr: u32,
+    pub display_version: String,
+    pub high_contrast: bool,
+    /// Keys Windows refuses writes to (policy, UCPD...). Veneer skips them.
+    pub protected: BTreeSet<SettingKey>,
+}
+
+impl Capabilities {
+    /// Windows 11 starts at build 22000.
+    pub fn supported(&self) -> bool {
+        self.build >= 22000
+    }
+}
+
 /// The registry-level values a look writes, in the order they are written.
+///
+/// Colour formats are the least certain part: `DwmColorizationColor` is `0xAARRGGBB`, the other
+/// colours `0xAABBGGRR`, and `StartColorMenu` takes palette shade 4. All of that is from
+/// community notes, so check it with `veneer-probe diff` after picking an accent in Settings.
 pub fn look_values(look: &SystemLook) -> Vec<(SettingKey, SettingValue)> {
     use SettingKey as K;
-    use SettingValue::{Binary, Bool, Dword, Str};
+    use SettingValue::{Auto, Binary, Bool, Dword};
     let palette = accent_palette(look.accent);
     let flag = |b: bool| Dword(u32::from(b));
     vec![
@@ -140,12 +191,14 @@ pub fn look_values(look: &SystemLook) -> Vec<(SettingKey, SettingValue)> {
         (K::ColorPrevalenceTaskbar, flag(look.accent_on_taskbar)),
         (K::ColorPrevalenceTitleBars, flag(look.accent_on_title_bars)),
         (K::DwmAccentColor, Dword(to_abgr(look.accent, 0xFF))),
-        (K::DwmColorizationColor, Dword(to_abgr(look.accent, 0xC4))),
+        // ARGB, unlike its neighbours. Verify with `veneer-probe diff`.
+        (K::DwmColorizationColor, Dword(to_argb(look.accent, 0xC4))),
         (K::AccentPalette, Binary(palette_bytes(&palette).to_vec())),
         (K::AccentColorMenu, Dword(to_abgr(look.accent, 0xFF))),
-        (K::StartColorMenu, Dword(to_abgr(palette[1], 0xFF))),
+        // Shade 4 of the palette. Verify with `veneer-probe diff`.
+        (K::StartColorMenu, Dword(to_abgr(palette[4], 0xFF))),
         // Windows would otherwise recolour the accent from the wallpaper.
-        (K::AutoColorization, Str("0".to_string())),
+        (K::AutoColorization, Auto(0)),
         (
             K::TaskbarAl,
             Dword(match look.taskbar_align {
@@ -161,6 +214,7 @@ pub fn look_values(look: &SystemLook) -> Vec<(SettingKey, SettingValue)> {
                 SearchMode::Hidden => 0,
                 SearchMode::Icon => 1,
                 SearchMode::Box => 2,
+                SearchMode::IconLabel => 3,
             }),
         ),
         (K::TaskbarAutohide, Bool(look.taskbar_autohide)),
@@ -202,7 +256,8 @@ pub fn build_report(
     }
 }
 
-pub trait Backend: Send {
+/// Not `Send`: a COM-backed implementation lives on one thread (see `BackendWorker`).
+pub trait Backend {
     fn name(&self) -> &'static str;
     /// Reads one setting. A failed read is `Unreadable`, never `Absent`.
     fn read(&self, key: SettingKey) -> Captured<SettingValue>;
@@ -211,16 +266,21 @@ pub trait Backend: Send {
     fn write(&mut self, key: SettingKey, value: Option<&SettingValue>) -> Result<(), BackendError>;
     /// Puts the wallpaper back as described by `original`.
     fn restore_wallpaper(&mut self, original: &WallpaperOriginal) -> Outcome;
-    /// Keys `apply` will write for this look; the engine captures their originals first.
-    fn keys_for(&self, look: &SystemLook) -> Vec<SettingKey> {
-        look_values(look).into_iter().map(|(k, _)| k).collect()
-    }
-    /// `wallpaper` is the image file to set (a generated PNG at the screen's resolution, or an
-    /// existing file); `None` keeps the current wallpaper and is reported as `Skipped`.
-    /// Every apply also writes `AutoColorization = "0"` so Windows does not override the accent.
-    fn apply(&mut self, look: &SystemLook, wallpaper: Option<&Path>) -> ApplyReport;
-    fn screen_size(&self) -> (u32, u32);
+    /// Writes `look_values(look)` except the keys in `skip` (locked or protected, already
+    /// reported by the engine), then applies the wallpaper plan.
+    fn apply(
+        &mut self,
+        look: &SystemLook,
+        skip: &BTreeSet<SettingKey>,
+        wallpaper: &WallpaperPlan,
+    ) -> ApplyReport;
+    /// Connected displays; empty when unknown (the engine then renders 2560x1440).
+    fn monitors(&self) -> Vec<MonitorInfo>;
+    fn capabilities(&mut self) -> Capabilities;
     fn restart_explorer(&mut self) -> Result<(), BackendError>;
+    /// Whether Veneer has ever changed this machine (survives losing the snapshot file).
+    fn marker(&self) -> bool;
+    fn set_marker(&mut self, on: bool) -> Result<(), BackendError>;
 
     /// Restores every captured entry: `Absent` deletes, `Value` writes back, `Unreadable` is
     /// skipped and reported. One failed entry does not stop the others.
@@ -282,10 +342,12 @@ pub struct MockState {
     pub wallpaper: Captured<WallpaperOriginal>,
 }
 
-/// In-memory stand-in for a Windows machine, used until the real backend lands.
+/// In-memory stand-in for a Windows machine, used by the UI on non-Windows hosts and by tests.
 pub struct MockBackend {
     state: MockState,
-    screen: (u32, u32),
+    monitors: Vec<MonitorInfo>,
+    capabilities: Capabilities,
+    marker: bool,
     /// Keys whose writes fail, for tests.
     failing: BTreeSet<SettingKey>,
 }
@@ -296,7 +358,7 @@ impl MockBackend {
     pub fn new() -> Self {
         let settings = look_values(&SystemLook::windows_default())
             .into_iter()
-            .map(|(k, v)| (k, Captured::Value(v)))
+            .map(|(k, v)| (k, Captured::Value(v.normalized())))
             .collect();
         Self::with_state(MockState {
             settings,
@@ -307,7 +369,15 @@ impl MockBackend {
     pub fn with_state(state: MockState) -> Self {
         MockBackend {
             state,
-            screen: (2560, 1440),
+            monitors: Vec::new(),
+            capabilities: Capabilities {
+                build: 26100,
+                ubr: 0,
+                display_version: "24H2".to_string(),
+                high_contrast: false,
+                protected: BTreeSet::new(),
+            },
+            marker: false,
             failing: BTreeSet::new(),
         }
     }
@@ -323,6 +393,18 @@ impl MockBackend {
                 backup_copy: None,
             },
             per_monitor: Vec::new(),
+            per_monitor_backup: Vec::new(),
+            position: None,
+        });
+    }
+
+    /// Pretends the desktop is a slideshow or Spotlight.
+    pub fn set_wallpaper_kind(&mut self, kind: WallpaperKind) {
+        self.state.wallpaper = Captured::Value(WallpaperOriginal {
+            kind,
+            per_monitor: Vec::new(),
+            per_monitor_backup: Vec::new(),
+            position: None,
         });
     }
 
@@ -332,6 +414,14 @@ impl MockBackend {
             Captured::Absent => self.state.settings.remove(&key),
             v => self.state.settings.insert(key, v),
         };
+    }
+
+    pub fn set_monitors(&mut self, monitors: Vec<MonitorInfo>) {
+        self.monitors = monitors;
+    }
+
+    pub fn set_capabilities(&mut self, capabilities: Capabilities) {
+        self.capabilities = capabilities;
     }
 
     /// Makes writes to `key` fail from now on.
@@ -372,7 +462,10 @@ impl Backend for MockBackend {
             return Err(BackendError::Write(format!("{key:?}: access denied")));
         }
         match value {
-            Some(v) => self.state.settings.insert(key, Captured::Value(v.clone())),
+            Some(v) => self
+                .state
+                .settings
+                .insert(key, Captured::Value(v.clone().normalized())),
             None => self.state.settings.remove(&key),
         };
         Ok(())
@@ -388,15 +481,31 @@ impl Backend for MockBackend {
                 *path = copy.clone();
             }
             *backup_copy = None;
+            for (i, (_, p)) in restored.per_monitor.iter_mut().enumerate() {
+                if !Path::new(p.as_str()).is_file()
+                    && let Some(Some(copy)) = original.per_monitor_backup.get(i)
+                {
+                    *p = copy.clone();
+                }
+            }
+            restored.per_monitor_backup = Vec::new();
         }
         self.state.wallpaper = Captured::Value(restored);
         Outcome::Ok
     }
 
-    fn apply(&mut self, look: &SystemLook, wallpaper: Option<&Path>) -> ApplyReport {
+    fn apply(
+        &mut self,
+        look: &SystemLook,
+        skip: &BTreeSet<SettingKey>,
+        wallpaper: &WallpaperPlan,
+    ) -> ApplyReport {
         let mut restart = false;
         let mut outcomes = Vec::new();
         for (key, value) in look_values(look) {
+            if skip.contains(&key) {
+                continue;
+            }
             let before = self.read(key);
             let outcome = self.write(key, Some(&value)).into();
             if key.needs_explorer_restart() && before != self.read(key) {
@@ -407,21 +516,47 @@ impl Backend for MockBackend {
         outcomes.push((
             ApplyItemKind::Wallpaper,
             match wallpaper {
-                Some(p) => {
+                WallpaperPlan::Keep(reason) => Outcome::Skipped(reason.clone()),
+                WallpaperPlan::Same(p) => {
                     self.set_wallpaper_file(p);
                     Outcome::Ok
                 }
-                None => Outcome::Skipped(Reason::new(Reason::WALLPAPER_MISSING)),
+                WallpaperPlan::PerMonitor(list) => {
+                    match list.first() {
+                        Some((_, first)) => self.set_wallpaper_file(first),
+                        None => return build_report(outcomes, restart),
+                    }
+                    if let Captured::Value(w) = &mut self.state.wallpaper {
+                        w.per_monitor = list
+                            .iter()
+                            .map(|(id, p)| (id.clone(), p.display().to_string()))
+                            .collect();
+                    }
+                    Outcome::Ok
+                }
             },
         ));
         build_report(outcomes, restart)
     }
 
-    fn screen_size(&self) -> (u32, u32) {
-        self.screen
+    fn monitors(&self) -> Vec<MonitorInfo> {
+        self.monitors.clone()
+    }
+
+    fn capabilities(&mut self) -> Capabilities {
+        self.capabilities.clone()
     }
 
     fn restart_explorer(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    fn marker(&self) -> bool {
+        self.marker
+    }
+
+    fn set_marker(&mut self, on: bool) -> Result<(), BackendError> {
+        self.marker = on;
         Ok(())
     }
 }

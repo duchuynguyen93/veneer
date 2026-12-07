@@ -10,17 +10,19 @@ pub mod presets;
 pub mod snapshot;
 pub mod store;
 pub mod wallpaper;
+pub mod worker;
 
 pub use accent::{
     accent_palette, contrast_ratio, ensure_contrast, palette_bytes, relative_luminance, to_abgr,
     to_argb,
 };
 pub use backend::{
-    ApplyItem, ApplyItemKind, ApplyReport, Backend, MockBackend, MockState, Outcome, Reason,
-    look_values,
+    ApplyItem, ApplyItemKind, ApplyReport, Backend, Capabilities, MockBackend, MockState,
+    MonitorInfo, Outcome, Reason, WallpaperPlan, build_report, look_values,
 };
 pub use engine::{
-    apply_preset, capture_before_write, reset_to_windows_default, restore_original, write_wallpaper,
+    ApplyOptions, apply_preset, apply_preset_force_new_snapshot, capture_before_write,
+    reset_to_windows_default, restore_original, write_wallpaper,
 };
 pub use error::{BackendError, CoreError};
 pub use model::{
@@ -28,7 +30,9 @@ pub use model::{
     ThemeMode, Tweaks, WidgetKind,
 };
 pub use snapshot::{
-    Captured, SettingKey, SettingValue, Snapshot, WallpaperKind, WallpaperOriginal,
+    Captured, LockCategory, RestoreTarget, SettingKey, SettingValue, Snapshot, WallpaperKind,
+    WallpaperOriginal,
 };
 pub use store::{PresetOverride, Settings, Store};
 pub use wallpaper::{WallpaperSpec, render};
+pub use worker::BackendWorker;

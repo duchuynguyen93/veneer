@@ -79,6 +79,9 @@ pub enum SearchMode {
     Hidden,
     Icon,
     Box,
+    /// Search icon with a text label.
+    #[serde(rename = "icon-label")]
+    IconLabel,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

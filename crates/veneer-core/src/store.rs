@@ -1,6 +1,6 @@
 //! On-disk state: the original-system snapshot, user settings and generated wallpapers.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::model::{BarAlign, BarEdge, Preset, Rgb, SearchMode, TaskbarAlign, ThemeMode};
-use crate::snapshot::{SCHEMA_VERSION, Snapshot};
+use crate::snapshot::{LockCategory, SCHEMA_VERSION, Snapshot};
 
 const SNAPSHOT_FILE: &str = "original-snapshot.json";
 const SETTINGS_FILE: &str = "settings.json";
@@ -27,6 +27,10 @@ pub struct Settings {
     pub selected: Option<String>,
     /// Only what differs from the built-in preset, by preset id.
     pub presets: HashMap<String, PresetOverride>,
+    /// "Keep mine": categories every preset leaves alone.
+    pub locked: BTreeSet<LockCategory>,
+    /// Replace a slideshow or Windows Spotlight background too (default: leave it alone).
+    pub replace_slideshow: bool,
 }
 
 impl Default for Settings {
@@ -36,6 +40,8 @@ impl Default for Settings {
             language: None,
             selected: None,
             presets: HashMap::new(),
+            locked: BTreeSet::new(),
+            replace_slideshow: false,
         }
     }
 }
@@ -114,7 +120,11 @@ impl PresetOverride {
 
 #[derive(Clone, Debug)]
 pub struct Store {
+    /// Snapshot, settings and backups (`%APPDATA%\veneer` on Windows).
     pub dir: PathBuf,
+    /// Generated wallpapers and the log (`%LOCALAPPDATA%\veneer` on Windows): machine-local
+    /// files that must not roam.
+    cache: PathBuf,
 }
 
 /// Writes through a temp file and renames, so a crash never leaves a half-written file.
@@ -131,15 +141,41 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
 }
 
 impl Store {
+    /// One directory for everything (`VENEER_DATA_DIR`, tests).
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Store { dir: dir.into() }
+        let dir = dir.into();
+        Store {
+            cache: dir.clone(),
+            dir,
+        }
     }
 
-    /// `<config dir>/veneer` (`%APPDATA%\veneer` on Windows).
-    pub fn default_dir() -> PathBuf {
-        dirs::config_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("veneer")
+    /// Separate config and cache directories.
+    pub fn with_dirs(dir: impl Into<PathBuf>, cache: impl Into<PathBuf>) -> Self {
+        Store {
+            dir: dir.into(),
+            cache: cache.into(),
+        }
+    }
+
+    /// The per-user locations: `<config dir>/veneer` and `<local data dir>/veneer`
+    /// (`%APPDATA%` and `%LOCALAPPDATA%` on Windows).
+    pub fn standard() -> Self {
+        let sub = |base: Option<PathBuf>| base.unwrap_or_else(std::env::temp_dir).join("veneer");
+        Store::with_dirs(sub(dirs::config_dir()), sub(dirs::data_local_dir()))
+    }
+
+    pub fn cache_dir(&self) -> PathBuf {
+        self.cache.clone()
+    }
+
+    /// Where generated wallpapers live.
+    pub fn wallpapers_dir(&self) -> PathBuf {
+        self.cache.join("wallpapers")
+    }
+
+    pub fn log_path(&self) -> PathBuf {
+        self.cache.join("veneer.log")
     }
 
     fn snapshot_path(&self) -> PathBuf {
@@ -148,10 +184,6 @@ impl Store {
 
     pub fn backup_dir(&self) -> PathBuf {
         self.dir.join("backup")
-    }
-
-    pub fn wallpaper_path(&self, preset_id: &str) -> PathBuf {
-        self.dir.join("wallpapers").join(format!("{preset_id}.png"))
     }
 
     pub fn original_snapshot(&self) -> Result<Option<Snapshot>, CoreError> {

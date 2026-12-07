@@ -12,7 +12,9 @@ toml = "0.8"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 thiserror = "2.0.21"
 dirs = "6"
+futures-channel = "0.3"
 
 [dev-dependencies]
 toml = "0.8"
 tempfile = "3"
+futures-executor = "0.3"

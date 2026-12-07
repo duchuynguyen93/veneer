@@ -104,3 +104,9 @@
 "ui.sheet.summary" = "{ok} đã áp dụng · {skipped} bỏ qua · {failed} lỗi"
 "ui.applied_short" = "Đã áp dụng"
 "ui.edge_hint" = "Chọn cạnh màn hình đặt thanh tác vụ."
+
+"opt.icon_label" = "Biểu tượng + nhãn"
+"reason.locked" = "giữ nguyên theo bạn đã đặt (Giữ nguyên của tôi)"
+"reason.protected" = "Windows không cho đổi cài đặt này"
+"reason.snapshot_lost" = "bản ghi giao diện gốc đã mất, không lưu gì thêm"
+"reason.wallpaper_slideshow" = "hình nền đang là trình chiếu hoặc Spotlight, giữ nguyên"

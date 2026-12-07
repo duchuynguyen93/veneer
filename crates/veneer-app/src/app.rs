@@ -1,14 +1,14 @@
 //! Application state and actions. Rendering lives in `ui/`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::*;
 use veneer_core::{
-    ApplyItem, ApplyItemKind, ApplyReport, Backend, BarEdge, BarSpec, CoreError, MockBackend,
-    Outcome, Preset, PresetOverride, Reason, Settings, Store, presets,
+    ApplyItem, ApplyItemKind, ApplyOptions, ApplyReport, Backend, BackendWorker, BarEdge, BarSpec,
+    CoreError, MockBackend, Outcome, Preset, PresetOverride, Reason, Settings, Store, presets,
 };
 
 use crate::i18n::{Lang, t};
@@ -16,7 +16,7 @@ use crate::theme;
 
 pub const PREVIEW_SIZE: (u32, u32) = (960, 540);
 
-pub type SharedBackend = Arc<Mutex<Box<dyn Backend>>>;
+pub type SharedBackend = Arc<BackendWorker>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Knob {
@@ -161,6 +161,8 @@ pub struct VeneerApp {
     report_epoch: u32,
     pub confirm_reset: bool,
     confirm_epoch: u32,
+    /// The record of the original look is gone: the dialog asks what to do.
+    pub snapshot_lost: bool,
     pub lang: Lang,
     pub tab: Tab,
     pub inspector_scroll: ScrollHandle,
@@ -180,10 +182,10 @@ fn failure_report(title_key: &'static str, title_name: Option<String>, e: CoreEr
 
 impl VeneerApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let dir = std::env::var_os("VENEER_DATA_DIR")
+        let store = std::env::var_os("VENEER_DATA_DIR")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(Store::default_dir);
-        let store = Store::new(dir);
+            .map(Store::new)
+            .unwrap_or_else(Store::standard);
         let settings = store.load_settings().unwrap_or_else(|e| {
             log::warn!("settings unreadable, using defaults: {e}");
             Settings::default()
@@ -194,8 +196,10 @@ impl VeneerApp {
             .as_ref()
             .and_then(|id| presets.iter().position(|p| &p.id == id))
             .unwrap_or(0);
-        // M0 always runs against the mock; M1 swaps in the Windows backend on `cfg(windows)`.
-        let backend: SharedBackend = Arc::new(Mutex::new(Box::new(MockBackend::new())));
+        let backend: SharedBackend = Arc::new(BackendWorker::spawn(
+            || Box::new(MockBackend::new()),
+            store.clone(),
+        ));
         let has_snapshot = store.original_snapshot().ok().flatten().is_some();
         let lang = settings
             .language
@@ -219,6 +223,7 @@ impl VeneerApp {
             report_epoch: 0,
             confirm_reset: false,
             confirm_epoch: 0,
+            snapshot_lost: false,
             lang,
             tab: Tab::Look,
             inspector_scroll: ScrollHandle::new(),
@@ -396,18 +401,24 @@ impl VeneerApp {
         let store = self.store.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let store2 = store.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut guard = backend.lock().unwrap_or_else(|e| e.into_inner());
-                    job(&mut **guard, &store2)
-                })
-                .await;
+            let result = backend
+                .call(move |b, s| job(b, s))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(CoreError::Io(std::io::Error::other(
+                        "the backend thread stopped",
+                    )))
+                });
             let has_snapshot = store.original_snapshot().ok().flatten().is_some();
             let _ = this.update(cx, |this, cx| {
                 this.busy = None;
                 this.has_snapshot = has_snapshot;
+                if matches!(result, Err(CoreError::SnapshotLost)) {
+                    // Not a failure: ask the user what to do (see `ui::lost`).
+                    this.snapshot_lost = true;
+                    cx.notify();
+                    return;
+                }
                 let report = match result {
                     Ok(r) => Report {
                         title_key,
@@ -464,13 +475,21 @@ impl VeneerApp {
     pub fn apply(&mut self, cx: &mut Context<Self>) {
         let preset = self.effective(self.selected);
         let name = preset.name.clone();
+        let opts = self.apply_options();
         self.run_job(
             "ui.applying",
             "ui.report.applied",
             Some(name),
             cx,
-            move |b, s| veneer_core::apply_preset(b, s, &preset),
+            move |b, s| veneer_core::apply_preset(b, s, &preset, &opts),
         );
+    }
+
+    fn apply_options(&self) -> ApplyOptions {
+        ApplyOptions {
+            locked: self.settings.locked.clone(),
+            replace_slideshow: self.settings.replace_slideshow,
+        }
     }
 
     pub fn restore(&mut self, cx: &mut Context<Self>) {
@@ -516,15 +535,14 @@ impl VeneerApp {
     pub fn restart_explorer(&mut self, cx: &mut Context<Self>) {
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    backend
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .restart_explorer()
-                })
-                .await;
+            let result = backend
+                .call(|b, _| b.restart_explorer())
+                .await
+                .unwrap_or_else(|_| {
+                    Err(veneer_core::BackendError::Explorer(
+                        "backend thread stopped".into(),
+                    ))
+                });
             let _ = this.update(cx, |this, cx| {
                 if let Some(r) = &mut this.report {
                     r.needs_restart = false;

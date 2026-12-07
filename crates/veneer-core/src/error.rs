@@ -19,6 +19,8 @@ pub enum CoreError {
     Image(#[from] image::ImageError),
     #[error("snapshot schema version {0} is newer than this build understands")]
     UnsupportedSnapshot(u32),
+    #[error("the record of your original look is gone, but Veneer has changed this PC before")]
+    SnapshotLost,
     #[error("backend error: {0}")]
     Backend(#[from] BackendError),
 }

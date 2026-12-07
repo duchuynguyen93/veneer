@@ -288,6 +288,7 @@ impl VeneerApp {
                 (SearchMode::Hidden, "opt.hidden"),
                 (SearchMode::Icon, "opt.icon"),
                 (SearchMode::Box, "opt.box"),
+                (SearchMode::IconLabel, "opt.icon_label"),
             ],
             cx,
             |p, v| p.look.search = v,

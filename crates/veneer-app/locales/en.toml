@@ -104,3 +104,9 @@
 "ui.sheet.summary" = "{ok} applied · {skipped} skipped · {failed} failed"
 "ui.applied_short" = "Applied"
 "ui.edge_hint" = "Pick the screen edge for the taskbar."
+
+"opt.icon_label" = "Icon + label"
+"reason.locked" = "kept as you set it (Keep mine)"
+"reason.protected" = "Windows blocks changing this setting"
+"reason.snapshot_lost" = "the record of your original look is gone, nothing was saved"
+"reason.wallpaper_slideshow" = "your wallpaper is a slideshow or Spotlight, kept as is"

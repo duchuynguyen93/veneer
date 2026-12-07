@@ -128,6 +128,10 @@ mod tests {
             veneer_core::Reason::WALLPAPER_MISSING,
             veneer_core::Reason::NOTHING_TO_RESTORE,
             veneer_core::Reason::ERROR,
+            veneer_core::Reason::LOCKED,
+            veneer_core::Reason::PROTECTED,
+            veneer_core::Reason::SNAPSHOT_LOST,
+            veneer_core::Reason::WALLPAPER_SLIDESHOW,
         ] {
             assert!(has(Lang::En, key), "{key}");
         }
