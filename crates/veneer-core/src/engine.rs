@@ -141,40 +141,53 @@ fn is_inside(dir: &Path, path: &str) -> bool {
 }
 
 /// Copies one wallpaper file into `<dir>/backup/<name>.<ext>`; `None` when it is not a file.
-fn backup_file(store: &Store, src: &Path, name: &str) -> Result<Option<String>, CoreError> {
+fn backup_file(
+    store: &Store,
+    src: &Path,
+    name: &str,
+    fallback: Option<&Path>,
+) -> Result<Option<String>, CoreError> {
     let dir = store.backup_dir();
     // After a restore the system points at our backup copy; reuse it instead of copying a
     // file onto itself (which would truncate it).
     if src.starts_with(&dir) && src.is_file() {
         return Ok(Some(src.display().to_string()));
     }
-    if !src.is_file() {
+    // The original file may be gone; the system can still hold its pixels elsewhere.
+    let (src, ext) = if src.is_file() {
+        (
+            src,
+            src.extension().and_then(|e| e.to_str()).unwrap_or("img"),
+        )
+    } else if let Some(f) = fallback.filter(|f| f.is_file()) {
+        (f, "jpg")
+    } else {
         return Ok(None);
-    }
+    };
     fs::create_dir_all(&dir)?;
-    let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("img");
     let dst = dir.join(format!("{name}.{ext}"));
     fs::copy(src, &dst)?;
     Ok(Some(dst.display().to_string()))
 }
 
 /// Backs up the wallpaper file(s) of a captured `Picture`: the single file, and each
-/// per-monitor file. When the original file is gone, Windows keeps a transcoded copy; the real
-/// backend adds that as the source before this runs.
+/// per-monitor file. `fallback` stands in for a file that is already gone.
 fn backup_wallpaper_files(
     store: &Store,
     original: &mut WallpaperOriginal,
+    fallback: Option<&Path>,
 ) -> Result<(), CoreError> {
     let WallpaperKind::Picture { path, backup_copy } = &mut original.kind else {
         return Ok(());
     };
-    *backup_copy = backup_file(store, Path::new(path.as_str()), "wallpaper")?;
+    *backup_copy = backup_file(store, Path::new(path.as_str()), "wallpaper", fallback)?;
     original.per_monitor_backup = Vec::new();
     for (n, (_, p)) in original.per_monitor.iter().enumerate() {
         original.per_monitor_backup.push(backup_file(
             store,
             Path::new(p.as_str()),
             &format!("wallpaper-{n}"),
+            fallback,
         )?);
     }
     Ok(())
@@ -208,7 +221,7 @@ pub fn capture_before_write(
     if wallpaper && snap.wallpaper.is_none() {
         let mut original = backend.read_wallpaper();
         if let Captured::Value(w) = &mut original {
-            backup_wallpaper_files(store, w)?;
+            backup_wallpaper_files(store, w, backend.wallpaper_fallback_source().as_deref())?;
         }
         snap.wallpaper = Some(original);
         changed = true;
@@ -392,6 +405,7 @@ fn apply_look(
     }
 
     let report = backend.apply(look, &skip, &plan);
+    backend.notify_changed();
     let needs_restart = report.needs_explorer_restart;
     let clean = !report.has_failures();
     let report = build_report(
@@ -436,6 +450,7 @@ pub fn restore_original(
         return Ok(None);
     };
     let report = backend.restore(&snap);
+    backend.notify_changed();
     if !report.has_failures() {
         // Marker first: if it cannot be cleared the snapshot stays and Restore can be retried.
         backend.set_marker(false)?;

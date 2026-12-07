@@ -278,6 +278,14 @@ pub trait Backend {
     fn monitors(&self) -> Vec<MonitorInfo>;
     fn capabilities(&mut self) -> Capabilities;
     fn restart_explorer(&mut self) -> Result<(), BackendError>;
+    /// Called after an apply or a restore: tell the running system its settings changed
+    /// (a `WM_SETTINGCHANGE` broadcast on Windows).
+    fn notify_changed(&mut self) {}
+    /// A file that still holds the current wallpaper's pixels when the wallpaper's own file is
+    /// gone (`TranscodedWallpaper` on Windows). Only used to make the backup copy.
+    fn wallpaper_fallback_source(&self) -> Option<PathBuf> {
+        None
+    }
     /// Whether Veneer has ever changed this machine (survives losing the snapshot file).
     fn marker(&self) -> bool;
     fn set_marker(&mut self, on: bool) -> Result<(), BackendError>;
