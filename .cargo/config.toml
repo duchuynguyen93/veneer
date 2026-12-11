@@ -1,3 +1,7 @@
 [build]
 target-dir = "target"
 incremental = true
+
+# Link the VC++ runtime statically so a fresh Windows PC does not need VCRUNTIME140.dll.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

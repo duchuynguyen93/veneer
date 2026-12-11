@@ -66,6 +66,18 @@ Each run saves `veneer-probe-<date>-<time>.txt` next to where you ran it; send t
 `%LOCALAPPDATA%\veneer\veneer.log` (emptied at start-up once it passes 1 MB). The bug button in the title
 bar copies app version, backend facts, settings, the last report and the end of the log to the clipboard.
 
+## Install
+
+Download `veneer-<version>-windows-x64-setup.exe` from the
+[Releases](https://github.com/duchuynguyen93/veneer/releases) page (or from the `veneer-release`
+artifact of a run on the Actions tab; there is also a portable zip). It installs per user, no admin
+rights needed. The build is not code-signed, so Windows SmartScreen shows "Windows protected your PC":
+click **More info**, then **Run anyway**.
+
+Uninstall from Settings, Apps. Uninstalling leaves `%APPDATA%\veneer` (settings and the snapshot of
+your original theme) and `%LOCALAPPDATA%\veneer` (log, generated wallpapers) in place on purpose, so
+**Restore original** still works if you reinstall. Delete those folders by hand to remove everything.
+
 ## Build
 
 Rust 1.99.1 (pinned in `rust-toolchain.toml`).
