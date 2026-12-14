@@ -16,6 +16,13 @@ search = "hidden"
 show_task_view = false
 show_widgets = false
 
+[look.cursor]
+kind = "generated"
+style = "rounded"
+fill = "#000000"
+outline = "#FFFFFF"
+accent = "#0A84FF"
+
 [look.wallpaper]
 kind = "mesh"
 colors = ["#5AA9FF", "#A78BFA", "#FDBA8C", "#F9A8D4"]

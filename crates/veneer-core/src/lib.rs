@@ -3,6 +3,7 @@
 
 pub mod accent;
 pub mod backend;
+pub mod cursor;
 pub mod engine;
 pub mod error;
 pub mod model;
@@ -27,8 +28,8 @@ pub use engine::{
 };
 pub use error::{BackendError, CoreError};
 pub use model::{
-    BarAlign, BarEdge, BarSpec, Preset, Rgb, SearchMode, ShellSpec, SystemLook, TaskbarAlign,
-    ThemeMode, Tweaks, WidgetKind,
+    BarAlign, BarEdge, BarSpec, CursorSpec, CursorStyle, Preset, Rgb, SearchMode, ShellSpec,
+    SystemLook, TaskbarAlign, ThemeMode, Tweaks, WidgetKind,
 };
 pub use snapshot::{
     Captured, LockCategory, RestoreTarget, SettingKey, SettingValue, Snapshot, WallpaperKind,

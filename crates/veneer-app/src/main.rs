@@ -8,6 +8,7 @@ mod assets;
 mod cli;
 mod i18n;
 mod logging;
+mod pack_text;
 mod theme;
 mod ui;
 
@@ -40,7 +41,23 @@ fn main() {
         veneer_win::attach_parent_console();
         std::process::exit(cli::run(&args));
     }
-    logging::init(&app::open_store());
+    // One window per user: a second launch hands its `.veneer` argument over and quits. Only
+    // the GUI path gets here, so CLI subcommands are never held back by a running window.
+    let store = app::open_store();
+    let _instance = match veneer_win::single_instance::acquire(
+        "Veneer.App",
+        &store.cache_dir(),
+        args.first().map(String::as_str),
+    ) {
+        veneer_win::single_instance::Instance::Running => return,
+        veneer_win::single_instance::Instance::First(guard) => {
+            if let Ok(mut slot) = app::HANDOFF.lock() {
+                *slot = Some(guard.listen());
+            }
+            guard
+        }
+    };
+    logging::init(&store);
 
     gpui_kit::application()
         .with_assets(assets::Assets)

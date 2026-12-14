@@ -12,6 +12,7 @@ pub const ADVANCED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\
 pub const SEARCH: &str = r"Software\Microsoft\Windows\CurrentVersion\Search";
 pub const VENEER: &str = r"Software\Veneer";
 pub const SPOTLIGHT: &str = r"Software\Microsoft\Windows\CurrentVersion\DesktopSpotlight\Settings";
+pub const CURSORS: &str = r"Control Panel\Cursors";
 pub const NT_VERSION: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
 
 /// Where a `SettingKey` is stored.
@@ -48,6 +49,26 @@ pub fn loc(key: SettingKey) -> Loc {
         K::TaskbarAutohide => Loc::AppBarAutohide,
         K::ClientAreaAnimation => Loc::ClientAreaAnimation,
         K::MinAnimate => Loc::MinAnimate,
+        // The scheme name is the key's default (unnamed) value.
+        K::CursorScheme => Loc::Reg(CURSORS, ""),
+        K::CursorSchemeSource => Loc::Reg(CURSORS, "Scheme Source"),
+        K::CursorArrow => Loc::Reg(CURSORS, "Arrow"),
+        K::CursorHelp => Loc::Reg(CURSORS, "Help"),
+        K::CursorAppStarting => Loc::Reg(CURSORS, "AppStarting"),
+        K::CursorWait => Loc::Reg(CURSORS, "Wait"),
+        K::CursorCrosshair => Loc::Reg(CURSORS, "Crosshair"),
+        K::CursorIBeam => Loc::Reg(CURSORS, "IBeam"),
+        K::CursorNWPen => Loc::Reg(CURSORS, "NWPen"),
+        K::CursorNo => Loc::Reg(CURSORS, "No"),
+        K::CursorSizeNS => Loc::Reg(CURSORS, "SizeNS"),
+        K::CursorSizeWE => Loc::Reg(CURSORS, "SizeWE"),
+        K::CursorSizeNWSE => Loc::Reg(CURSORS, "SizeNWSE"),
+        K::CursorSizeNESW => Loc::Reg(CURSORS, "SizeNESW"),
+        K::CursorSizeAll => Loc::Reg(CURSORS, "SizeAll"),
+        K::CursorUpArrow => Loc::Reg(CURSORS, "UpArrow"),
+        K::CursorHand => Loc::Reg(CURSORS, "Hand"),
+        K::CursorPin => Loc::Reg(CURSORS, "Pin"),
+        K::CursorPerson => Loc::Reg(CURSORS, "Person"),
     }
 }
 
@@ -74,8 +95,13 @@ fn to_setting(v: Value) -> Captured<SettingValue> {
             Ok(b) => Captured::Value(SettingValue::Dword(u32::from_le_bytes(b))),
             Err(_) => Captured::Unreadable("DWORD value has the wrong length".into()),
         },
-        Type::String | Type::ExpandString => match String::try_from(v) {
+        // The raw data: `%SystemRoot%` stays unexpanded, so the type and text survive a restore.
+        Type::String => match String::try_from(v) {
             Ok(s) => Captured::Value(SettingValue::Str(s)),
+            Err(e) => Captured::Unreadable(describe(&e)),
+        },
+        Type::ExpandString => match String::try_from(v) {
+            Ok(s) => Captured::Value(SettingValue::ExpandStr(s)),
             Err(e) => Captured::Unreadable(describe(&e)),
         },
         Type::Bytes => Captured::Value(SettingValue::Binary(v.to_vec())),
@@ -115,7 +141,7 @@ pub fn dword(c: &Captured<SettingValue>) -> Option<u32> {
 
 pub fn string(c: &Captured<SettingValue>) -> Option<String> {
     match c {
-        Captured::Value(SettingValue::Str(s)) => Some(s.clone()),
+        Captured::Value(SettingValue::Str(s) | SettingValue::ExpandStr(s)) => Some(s.clone()),
         _ => None,
     }
 }
@@ -138,6 +164,7 @@ pub fn write_hkcu_raw(path: &str, name: &str, value: Option<&SettingValue>) -> R
     match value {
         SettingValue::Dword(n) => key.set_u32(name, *n),
         SettingValue::Str(s) => key.set_string(name, s),
+        SettingValue::ExpandStr(s) => key.set_expand_string(name, s),
         SettingValue::Binary(b) => key.set_bytes(name, Type::Bytes, b),
         // A string where the value already is one (AutoColorization is REG_SZ on most PCs),
         // a DWORD otherwise.

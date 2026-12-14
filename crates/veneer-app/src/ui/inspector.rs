@@ -4,7 +4,12 @@ use gpui_kit::component::slider::Slider;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use veneer_core::{BarAlign, BarEdge, LockCategory, Preset, Rgb, SearchMode, SettingKey};
+use veneer_core::{
+    BarAlign, BarEdge, CursorSpec, CursorStyle, LockCategory, Preset, Rgb, SearchMode, SettingKey,
+    SystemLook,
+};
+
+use std::sync::Arc;
 
 use super::widgets::{ClickHandler, Segment, card, hairline, icon, segmented, tip};
 use crate::app::{Knob, Tab, VeneerApp};
@@ -16,6 +21,61 @@ const SWATCHES: [u32; 10] = [
     0x0A84FF, 0xFF2D55, 0x7FD3FF, 0x6B7B6E, 0xFF9F0A, 0x30D158, 0xBF5AF2, 0xFF00A0, 0x88C0D0,
     0xFFD60A,
 ];
+
+/// Colours offered for cursor fill and outline, besides the preset's accent.
+const CURSOR_COLORS: [u32; 8] = [
+    0x000000, 0xFFFFFF, 0x2E3440, 0x333333, 0x3A3F3B, 0x0B0B14, 0xF2F0EA, 0xFF2D55,
+];
+
+/// The choices of the cursor style row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CursorChoice {
+    Keep,
+    Windows,
+    Style(CursorStyle),
+}
+
+impl CursorChoice {
+    fn of(spec: &CursorSpec) -> CursorChoice {
+        match spec {
+            CursorSpec::Keep => CursorChoice::Keep,
+            CursorSpec::WindowsDefault => CursorChoice::Windows,
+            CursorSpec::Generated { style, .. } => CursorChoice::Style(*style),
+        }
+    }
+}
+
+/// A generated set of `style`, keeping the colours of the current one (black on white, accent
+/// from the look, when there is none yet).
+pub fn cursor_spec_for(look: &SystemLook, style: CursorStyle) -> CursorSpec {
+    match &look.cursor {
+        CursorSpec::Generated {
+            fill,
+            outline,
+            accent,
+            ..
+        } => CursorSpec::Generated {
+            style,
+            fill: *fill,
+            outline: *outline,
+            accent: *accent,
+        },
+        _ => CursorSpec::Generated {
+            style,
+            fill: Rgb(0, 0, 0),
+            outline: Rgb(255, 255, 255),
+            accent: look.accent,
+        },
+    }
+}
+
+fn set_cursor_choice(p: &mut Preset, choice: CursorChoice) {
+    p.look.cursor = match choice {
+        CursorChoice::Keep => CursorSpec::Keep,
+        CursorChoice::Windows => CursorSpec::WindowsDefault,
+        CursorChoice::Style(style) => cursor_spec_for(&p.look, style),
+    };
+}
 
 impl VeneerApp {
     fn slider_row(&self, knob: Knob, p: &Preset) -> Div {
@@ -490,7 +550,13 @@ impl VeneerApp {
         ]
     }
 
-    fn tab_system(&self, p: &Preset, accent: Hsla, cx: &mut Context<Self>) -> Vec<Div> {
+    fn tab_system(
+        &self,
+        p: &Preset,
+        accent: Hsla,
+        cursor_images: &[Arc<Image>],
+        cx: &mut Context<Self>,
+    ) -> Vec<Div> {
         let look = &p.look;
         let dark = look.apps_mode == veneer_core::ThemeMode::Dark;
         vec![
@@ -568,6 +634,7 @@ impl VeneerApp {
                     ),
                     self.lock_reason(&[SettingKey::ColorPrevalenceTitleBars], false, None),
                 )),
+            self.cursors_card(p, cursor_images, cx),
             self.keep_card(accent, cx),
             div().flex().flex_row().child(
                 div()
@@ -592,6 +659,151 @@ impl VeneerApp {
         ]
     }
 
+    /// One row of colour dots for a cursor colour; `set` stores the picked colour.
+    fn cursor_color_row(
+        &self,
+        id: &'static str,
+        label: &str,
+        current: Rgb,
+        accent: Rgb,
+        cx: &mut Context<Self>,
+        set: fn(&mut CursorSpec, Rgb),
+    ) -> Div {
+        let mut palette: Vec<Rgb> = CURSOR_COLORS
+            .iter()
+            .map(|hex| Rgb((hex >> 16) as u8, (hex >> 8) as u8, *hex as u8))
+            .collect();
+        palette.push(accent);
+        let dots = palette.into_iter().enumerate().map(|(ix, c)| {
+            let on = c == current;
+            div()
+                .id((id, ix))
+                .size(px(26.))
+                .p(px(2.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_2()
+                .border_color(if on {
+                    theme::color(theme::TEXT)
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.edit_preset(true, cx, |p| set(&mut p.look.cursor, c))
+                }))
+                .child(
+                    div()
+                        .size(px(18.))
+                        .rounded_full()
+                        .bg(theme::rgb_to_hsla(c))
+                        // Black and white dots vanish into the card without a hairline.
+                        .border_1()
+                        .border_color(theme::color(theme::BORDER_STRONG)),
+                )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .py(px(6.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(theme::color(theme::TEXT))
+                    .child(label.to_string()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(2.))
+                    .children(dots),
+            )
+    }
+
+    fn cursors_card(&self, p: &Preset, images: &[Arc<Image>], cx: &mut Context<Self>) -> Div {
+        let spec = &p.look.cursor;
+        let style = self.choice_row(
+            "cursor-style",
+            &self.tr("choice.cursor_style"),
+            CursorChoice::of(spec),
+            &[
+                (CursorChoice::Keep, "opt.cursor_keep"),
+                (CursorChoice::Windows, "opt.cursor_windows"),
+                (
+                    CursorChoice::Style(CursorStyle::Classic),
+                    "opt.cursor_classic",
+                ),
+                (
+                    CursorChoice::Style(CursorStyle::Rounded),
+                    "opt.cursor_rounded",
+                ),
+                (CursorChoice::Style(CursorStyle::Pixel), "opt.cursor_pixel"),
+            ],
+            cx,
+            set_cursor_choice,
+        );
+        let mut card = card(&self.tr("card.cursors")).child(style);
+        match spec {
+            CursorSpec::Keep => card = card.child(self.note("cursor.note_keep")),
+            CursorSpec::WindowsDefault => card = card.child(self.note("cursor.note_windows")),
+            CursorSpec::Generated {
+                fill,
+                outline,
+                accent,
+                ..
+            } => {
+                card = card
+                    .child(self.cursor_color_row(
+                        "cursor-fill",
+                        &self.tr("cursor.fill"),
+                        *fill,
+                        *accent,
+                        cx,
+                        |s, c| {
+                            if let CursorSpec::Generated { fill, .. } = s {
+                                *fill = c;
+                            }
+                        },
+                    ))
+                    .child(self.cursor_color_row(
+                        "cursor-outline",
+                        &self.tr("cursor.outline"),
+                        *outline,
+                        *accent,
+                        cx,
+                        |s, c| {
+                            if let CursorSpec::Generated { outline, .. } = s {
+                                *outline = c;
+                            }
+                        },
+                    ))
+                    .child(
+                        div()
+                            .mt(px(8.))
+                            .px(px(12.))
+                            .py(px(10.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(10.))
+                            .bg(theme::color(theme::STAGE))
+                            .children(images.iter().map(|image| {
+                                img(ImageSource::Image(image.clone()))
+                                    .size(px(48.))
+                                    .flex_none()
+                            })),
+                    );
+            }
+        }
+        card
+    }
+
     fn keep_card(&self, accent: Hsla, cx: &mut Context<Self>) -> Div {
         let mut card = card(&self.tr("card.keep"));
         for (i, (cat, id, key)) in [
@@ -599,6 +811,7 @@ impl VeneerApp {
             (LockCategory::Colors, "keep-colors", "lock.colors"),
             (LockCategory::Taskbar, "keep-taskbar", "lock.taskbar"),
             (LockCategory::Effects, "keep-effects", "lock.effects"),
+            (LockCategory::Cursors, "keep-cursors", "lock.cursors"),
         ]
         .into_iter()
         .enumerate()
@@ -696,10 +909,15 @@ impl VeneerApp {
         })
         .collect();
 
+        let cursor_images = if self.tab == Tab::System {
+            self.cursor_images(&p.look.cursor)
+        } else {
+            Vec::new()
+        };
         let body = match self.tab {
             Tab::Look => self.tab_look(&p, cx),
             Tab::Taskbar => self.tab_taskbar(&p, accent, cx),
-            Tab::System => self.tab_system(&p, accent, cx),
+            Tab::System => self.tab_system(&p, accent, &cursor_images, cx),
         };
 
         let restore_label = self.tr("ui.restore");

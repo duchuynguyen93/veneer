@@ -84,6 +84,37 @@ pub enum SearchMode {
     IconLabel,
 }
 
+/// Drawing style of generated cursors.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CursorStyle {
+    /// Straight edges, mitred corners.
+    Classic,
+    /// Soft corners.
+    Rounded,
+    /// Drawn on a 16x16 grid and scaled up without smoothing.
+    Pixel,
+}
+
+/// What a preset does with the mouse cursors.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CursorSpec {
+    /// Veneer does not decide: the cursors the user had before Veneer.
+    #[default]
+    Keep,
+    /// The stock "Windows Default" scheme.
+    WindowsDefault,
+    /// Cursors drawn by Veneer.
+    Generated {
+        style: CursorStyle,
+        fill: Rgb,
+        outline: Rgb,
+        /// Colour of badges (help, working) and small details.
+        accent: Rgb,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct SystemLook {
@@ -101,6 +132,8 @@ pub struct SystemLook {
     pub show_task_view: bool,
     pub show_widgets: bool,
     pub wallpaper: WallpaperSpec,
+    #[serde(default)]
+    pub cursor: CursorSpec,
 }
 
 /// Fine-tuning sliders. Always pass through [`Tweaks::clamped`] before use.
@@ -293,6 +326,7 @@ impl SystemLook {
             wallpaper: WallpaperSpec::File {
                 path: r"C:\Windows\Web\Wallpaper\Windows\img0.jpg".to_string(),
             },
+            cursor: CursorSpec::WindowsDefault,
         }
     }
 }

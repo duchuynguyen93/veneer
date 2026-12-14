@@ -9,13 +9,14 @@ use image::ImageEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 
 use crate::backend::{
-    ApplyItemKind, ApplyReport, Backend, MonitorInfo, Outcome, Reason, WallpaperPlan, build_report,
-    look_values,
+    ApplyItemKind, ApplyReport, Backend, Capabilities, MonitorInfo, Outcome, Reason, WallpaperPlan,
+    build_report, look_values,
 };
+use crate::cursor::{self, CURSOR_KEYS, CursorLook, CursorRole, CursorWrite};
 use crate::error::CoreError;
-use crate::model::{Preset, SystemLook};
+use crate::model::{CursorSpec, Preset, SystemLook};
 use crate::snapshot::{
-    Captured, LockCategory, SettingKey, Snapshot, WallpaperKind, WallpaperOriginal,
+    Captured, LockCategory, SettingKey, SettingValue, Snapshot, WallpaperKind, WallpaperOriginal,
 };
 use crate::store::Store;
 use crate::wallpaper::{self, WallpaperSpec};
@@ -58,7 +59,7 @@ pub fn write_wallpaper(
     Ok(())
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in bytes {
         h ^= u64::from(*b);
@@ -341,6 +342,131 @@ fn plan_wallpaper(
     Ok(plan)
 }
 
+/// What to do with the cursors in one apply.
+enum CursorPlan {
+    /// Nothing to write (and nothing to report).
+    Nothing,
+    /// Not written, reported as skipped.
+    Skip(Reason),
+    Write {
+        values: Vec<CursorWrite>,
+        /// The current values must be captured into the snapshot first. False when the values
+        /// are the snapshot's own.
+        capture: bool,
+        /// The look whose files stay in use (the others are deleted afterwards).
+        look: Option<CursorLook>,
+    },
+}
+
+/// Whether `value` is a path inside Veneer's cursor folder.
+fn points_into(dir: &Path, value: &Captured<SettingValue>) -> bool {
+    match value {
+        Captured::Value(SettingValue::Str(s) | SettingValue::ExpandStr(s)) => is_inside(dir, s),
+        _ => false,
+    }
+}
+
+fn plan_cursors(
+    backend: &dyn Backend,
+    store: &Store,
+    id: &str,
+    spec: &CursorSpec,
+    caps: &Capabilities,
+    locked: &BTreeSet<LockCategory>,
+    snap: Option<&Snapshot>,
+) -> Result<CursorPlan, CoreError> {
+    if locked.contains(&LockCategory::Cursors) {
+        return Ok(CursorPlan::Skip(Reason::new(Reason::LOCKED)));
+    }
+    if caps.high_contrast && !matches!(spec, CursorSpec::Keep) {
+        return Ok(CursorPlan::Skip(Reason::new(Reason::HIGH_CONTRAST)));
+    }
+    Ok(match spec {
+        CursorSpec::Keep => {
+            // Veneer decides nothing: if it set cursors earlier, the user's own come back.
+            let Some(snap) = snap else {
+                return Ok(CursorPlan::Nothing);
+            };
+            let values: Vec<CursorWrite> = CURSOR_KEYS
+                .iter()
+                .filter_map(|k| match snap.settings.get(k)? {
+                    Captured::Absent => Some((*k, None)),
+                    Captured::Value(v) => Some((*k, Some(v.clone()))),
+                    Captured::Unreadable(_) => None,
+                })
+                .collect();
+            if caps.high_contrast || values.is_empty() {
+                CursorPlan::Nothing
+            } else {
+                CursorPlan::Write {
+                    values,
+                    capture: false,
+                    look: None,
+                }
+            }
+        }
+        CursorSpec::WindowsDefault => {
+            let mut values = cursor::windows_default_values();
+            // The stock scheme has no Pin / Person; remove the ones we wrote for a generated set.
+            let dir = store.cursors_dir();
+            for role in [CursorRole::Pin, CursorRole::Person] {
+                if points_into(&dir, &backend.read(role.key())) {
+                    values.push((role.key(), None));
+                }
+            }
+            CursorPlan::Write {
+                values,
+                capture: true,
+                look: None,
+            }
+        }
+        CursorSpec::Generated { .. } => {
+            let look = CursorLook::from_spec(spec).expect("generated spec has a look");
+            let files = cursor::ensure_set(&store.cursors_dir(), &look)?;
+            CursorPlan::Write {
+                values: cursor::generated_values(&format!("Veneer {id}"), &files),
+                capture: true,
+                look: Some(look),
+            }
+        }
+    })
+}
+
+/// Writes the values; one outcome for the whole set (the worst failure wins).
+fn write_cursors(backend: &mut dyn Backend, values: &[CursorWrite]) -> Outcome {
+    let mut outcome = Outcome::Ok;
+    for (key, value) in values {
+        if let Err(e) = backend.write(*key, value.as_ref())
+            && outcome == Outcome::Ok
+        {
+            outcome = Outcome::Failed(Reason::error(e.to_string()));
+        }
+    }
+    backend.notify_cursors_changed();
+    outcome
+}
+
+/// Deletes generated cursor folders nobody needs: all but `current` and the ones the snapshot's
+/// captured values point into.
+fn prune_cursors(store: &Store, current: Option<&CursorLook>) {
+    let root = store.cursors_dir();
+    let mut keep: Vec<String> = current.map(CursorLook::hash8).into_iter().collect();
+    if let Ok(Some(snap)) = store.original_snapshot() {
+        let norm = |s: &str| s.to_lowercase().replace('\\', "/");
+        let root_norm = format!("{}/", norm(&root.to_string_lossy()).trim_end_matches('/'));
+        for key in CURSOR_KEYS {
+            if let Some(Captured::Value(SettingValue::Str(s) | SettingValue::ExpandStr(s))) =
+                snap.settings.get(&key)
+                && let Some(rest) = norm(s).strip_prefix(&root_norm)
+                && let Some(name) = rest.split('/').next()
+            {
+                keep.push(name.to_string());
+            }
+        }
+    }
+    cursor::prune(&root, &keep);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Normal,
@@ -411,6 +537,18 @@ fn apply_look(
     }
 
     let plan = plan_wallpaper(backend, store, id, look, &locked, replace_slideshow)?;
+    let cursor_plan = plan_cursors(
+        backend,
+        store,
+        id,
+        &look.cursor,
+        &caps,
+        &locked,
+        store.original_snapshot()?.as_ref(),
+    )?;
+    if let CursorPlan::Write { capture: true, .. } = &cursor_plan {
+        keys.extend(CURSOR_KEYS);
+    }
     if lost {
         extra.push((
             ApplyItemKind::Snapshot,
@@ -429,6 +567,14 @@ fn apply_look(
     }
 
     let report = backend.apply(look, &skip, &plan);
+    match cursor_plan {
+        CursorPlan::Nothing => {}
+        CursorPlan::Skip(reason) => extra.push((ApplyItemKind::Cursors, Outcome::Skipped(reason))),
+        CursorPlan::Write { values, look, .. } => {
+            extra.push((ApplyItemKind::Cursors, write_cursors(backend, &values)));
+            prune_cursors(store, look.as_ref());
+        }
+    }
     backend.notify_changed();
     let needs_restart = report.needs_explorer_restart;
     let clean = !report.has_failures();
@@ -475,12 +621,19 @@ pub fn restore_original(
         return Ok(None);
     };
     let report = backend.restore(&snap);
+    if snap.settings.keys().any(|k| k.is_cursor()) {
+        backend.notify_cursors_changed();
+    }
     backend.notify_changed();
     if !report.has_failures() {
         // Marker first: if it cannot be cleared the snapshot stays and Restore can be retried.
         backend.set_marker(false)?;
         // The wallpaper backup stays on disk: the system may now point at it.
         store.clear_original_snapshot()?;
+        if snap.settings.keys().any(|k| k.is_cursor()) {
+            // The system points at the user's own cursors again.
+            cursor::prune(&store.cursors_dir(), &[]);
+        }
         record_leftover_wallpapers(backend, store);
     }
     Ok(Some(report))
@@ -494,6 +647,18 @@ mod tests {
     use crate::model::SystemLook;
     use crate::presets::builtin;
     use crate::snapshot::SettingValue;
+
+    /// The registry values of a stock Windows 11: the default look plus the stock cursor scheme.
+    fn default_settings(
+        look: &SystemLook,
+    ) -> std::collections::BTreeMap<SettingKey, Captured<SettingValue>> {
+        crate::look_values(look)
+            .into_iter()
+            .map(|(k, v)| (k, Some(v)))
+            .chain(cursor::windows_default_values())
+            .filter_map(|(k, v)| Some((k, Captured::Value(v?.normalized()))))
+            .collect()
+    }
 
     fn generated_files(store: &Store, id: &str) -> usize {
         fs::read_dir(store.wallpapers_dir())
@@ -542,7 +707,7 @@ mod tests {
         apply_preset(&mut backend, &store, &presets[0], &ApplyOptions::default()).unwrap();
         let first = store.original_snapshot().unwrap().expect("snapshot");
         assert_eq!(first.schema_version, 1);
-        assert_eq!(first.settings.len(), 18);
+        assert_eq!(first.settings.len(), 18 + CURSOR_KEYS.len());
         assert_eq!(
             first.settings[&SettingKey::TaskbarAl],
             original.settings[&SettingKey::TaskbarAl]
@@ -729,10 +894,7 @@ mod tests {
         assert!(!report.has_failures());
         assert!(store.original_snapshot().unwrap().is_some());
         let d = SystemLook::windows_default();
-        let expect: std::collections::BTreeMap<_, _> = crate::look_values(&d)
-            .into_iter()
-            .map(|(k, v)| (k, Captured::Value(v.normalized())))
-            .collect();
+        let expect = default_settings(&d);
         assert_eq!(backend.state().settings, expect);
         // The stock Windows wallpaper exists on Windows machines and not elsewhere: applied
         // when present, otherwise kept and reported as skipped.
@@ -832,11 +994,7 @@ mod tests {
     #[test]
     fn mock_default_matches_windows_default_look() {
         let mock = MockBackend::new();
-        let expect: std::collections::BTreeMap<_, _> =
-            crate::look_values(&SystemLook::windows_default())
-                .into_iter()
-                .map(|(k, v)| (k, Captured::Value(v.normalized())))
-                .collect();
+        let expect = default_settings(&SystemLook::windows_default());
         assert_eq!(mock.state().settings, expect);
         assert_eq!(
             mock.read(SettingKey::SearchMode),
@@ -1218,5 +1376,257 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         assert!(json.contains("\"effects\""));
         assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), s);
+    }
+
+    // ---- cursors -----------------------------------------------------------------------------
+
+    fn arrow(b: &MockBackend) -> Captured<SettingValue> {
+        b.read(SettingKey::CursorArrow)
+    }
+
+    fn generated_dirs(store: &Store) -> Vec<String> {
+        let mut dirs: Vec<String> = fs::read_dir(store.cursors_dir())
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        dirs.sort();
+        dirs
+    }
+
+    fn with_cursor(preset: &Preset, cursor: CursorSpec) -> Preset {
+        let mut p = preset.clone();
+        p.look.cursor = cursor;
+        p
+    }
+
+    /// A PC where the user had their own cursors, with no `Pin`/`Person` values.
+    fn user_cursors(b: &mut MockBackend) {
+        b.set_setting(
+            SettingKey::CursorArrow,
+            Captured::Value(SettingValue::Str(r"C:\mine\arrow.cur".into())),
+        );
+        b.set_setting(
+            SettingKey::CursorScheme,
+            Captured::Value(SettingValue::Str("My scheme".into())),
+        );
+        b.set_setting(
+            SettingKey::CursorHand,
+            Captured::Value(SettingValue::ExpandStr(
+                r"%SystemRoot%\mine\hand.cur".into(),
+            )),
+        );
+    }
+
+    #[test]
+    fn generated_cursors_are_written_reported_once_and_restored() {
+        let (_tmp, store, mut backend, presets) = setup();
+        user_cursors(&mut backend);
+        let original = backend.state().clone();
+        let report =
+            apply_preset(&mut backend, &store, &presets[0], &ApplyOptions::default()).unwrap();
+        assert_eq!(
+            report
+                .items
+                .iter()
+                .filter(|i| i.item == ApplyItemKind::Cursors)
+                .count(),
+            1,
+            "one row for the whole set"
+        );
+        assert_eq!(item(&report, ApplyItemKind::Cursors), &Outcome::Ok);
+        let Captured::Value(SettingValue::Str(path)) = arrow(&backend) else {
+            panic!("Arrow is not a string");
+        };
+        assert!(
+            path.ends_with("arrow.cur") && Path::new(&path).is_file(),
+            "{path}"
+        );
+        assert_eq!(
+            backend.read(SettingKey::CursorScheme),
+            Captured::Value(SettingValue::Str("Veneer orchard".into()))
+        );
+        assert!(matches!(
+            backend.read(SettingKey::CursorPin),
+            Captured::Value(SettingValue::Str(_))
+        ));
+
+        let snap = store.original_snapshot().unwrap().unwrap();
+        assert_eq!(snap.settings[&SettingKey::CursorPin], Captured::Absent);
+        assert_eq!(
+            snap.settings[&SettingKey::CursorHand],
+            Captured::Value(SettingValue::ExpandStr(
+                r"%SystemRoot%\mine\hand.cur".into()
+            ))
+        );
+
+        restore_original(&mut backend, &store).unwrap();
+        assert_eq!(backend.state(), &original);
+        assert!(generated_dirs(&store).is_empty(), "the generated files go");
+    }
+
+    #[test]
+    fn only_the_cursor_folder_in_use_stays() {
+        let (_tmp, store, mut backend, presets) = setup();
+        apply_preset(&mut backend, &store, &presets[0], &ApplyOptions::default()).unwrap();
+        assert_eq!(generated_dirs(&store).len(), 1);
+        apply_preset(&mut backend, &store, &presets[1], &ApplyOptions::default()).unwrap();
+        let dirs = generated_dirs(&store);
+        assert_eq!(dirs.len(), 1, "{dirs:?}");
+        let Captured::Value(SettingValue::Str(path)) = arrow(&backend) else {
+            panic!("Arrow is not a string");
+        };
+        assert!(path.contains(&dirs[0]), "{path} vs {dirs:?}");
+    }
+
+    #[test]
+    fn keep_without_earlier_cursor_changes_writes_nothing() {
+        let (_tmp, store, mut backend, presets) = setup();
+        user_cursors(&mut backend);
+        let before = backend.state().settings.clone();
+        let preset = with_cursor(&presets[0], CursorSpec::Keep);
+        let report = apply_preset(&mut backend, &store, &preset, &ApplyOptions::default()).unwrap();
+        assert!(
+            report
+                .items
+                .iter()
+                .all(|i| i.item != ApplyItemKind::Cursors)
+        );
+        let snap = store.original_snapshot().unwrap().unwrap();
+        assert!(snap.settings.keys().all(|k| !k.is_cursor()));
+        for key in CURSOR_KEYS {
+            assert_eq!(backend.state().settings.get(&key), before.get(&key));
+        }
+        assert!(generated_dirs(&store).is_empty());
+    }
+
+    #[test]
+    fn keep_after_generated_brings_the_users_own_cursors_back() {
+        let (_tmp, store, mut backend, presets) = setup();
+        user_cursors(&mut backend);
+        let own = backend.state().settings.clone();
+        apply_preset(&mut backend, &store, &presets[0], &ApplyOptions::default()).unwrap();
+        assert_ne!(arrow(&backend), own[&SettingKey::CursorArrow]);
+
+        let preset = with_cursor(&presets[1], CursorSpec::Keep);
+        let report = apply_preset(&mut backend, &store, &preset, &ApplyOptions::default()).unwrap();
+        assert_eq!(item(&report, ApplyItemKind::Cursors), &Outcome::Ok);
+        for key in CURSOR_KEYS {
+            assert_eq!(
+                backend.read(key),
+                own.get(&key).cloned().unwrap_or(Captured::Absent),
+                "{key:?}"
+            );
+        }
+        assert!(generated_dirs(&store).is_empty());
+    }
+
+    #[test]
+    fn locked_cursors_are_skipped_entirely() {
+        let (_tmp, store, mut backend, presets) = setup();
+        user_cursors(&mut backend);
+        let before = backend.state().settings.clone();
+        let opts = ApplyOptions {
+            locked: [LockCategory::Cursors].into(),
+            ..Default::default()
+        };
+        let report = apply_preset(&mut backend, &store, &presets[0], &opts).unwrap();
+        assert_eq!(
+            item(&report, ApplyItemKind::Cursors),
+            &Outcome::Skipped(Reason::new(Reason::LOCKED))
+        );
+        for key in CURSOR_KEYS {
+            assert_eq!(
+                backend.state().settings.get(&key),
+                before.get(&key),
+                "{key:?}"
+            );
+        }
+        let snap = store.original_snapshot().unwrap().unwrap();
+        assert!(snap.settings.keys().all(|k| !k.is_cursor()));
+        assert!(generated_dirs(&store).is_empty());
+    }
+
+    #[test]
+    fn high_contrast_skips_the_cursors() {
+        let (_tmp, store, mut backend, presets) = setup();
+        backend.set_capabilities(Capabilities {
+            build: 26100,
+            high_contrast: true,
+            ..Default::default()
+        });
+        let before = arrow(&backend);
+        let report =
+            apply_preset(&mut backend, &store, &presets[0], &ApplyOptions::default()).unwrap();
+        assert_eq!(
+            item(&report, ApplyItemKind::Cursors),
+            &Outcome::Skipped(Reason::new(Reason::HIGH_CONTRAST))
+        );
+        assert_eq!(arrow(&backend), before);
+    }
+
+    /// A snapshot made by v0.1.0 has no cursor keys: the first cursor write adds them, and
+    /// Restore brings the cursors back without touching what the snapshot already held.
+    #[test]
+    fn a_v0_1_0_snapshot_gains_cursor_keys_on_the_first_cursor_write() {
+        let (_tmp, store, mut backend, presets) = setup();
+        user_cursors(&mut backend);
+        let original = backend.state().clone();
+        // v0.1.0 applied the look keys only and left no cursor entries.
+        let preset = with_cursor(&presets[0], CursorSpec::Keep);
+        apply_preset(&mut backend, &store, &preset, &ApplyOptions::default()).unwrap();
+        let old = store.original_snapshot().unwrap().unwrap();
+        assert_eq!(old.settings.len(), 18);
+
+        apply_preset(&mut backend, &store, &presets[0], &ApplyOptions::default()).unwrap();
+        let new = store.original_snapshot().unwrap().unwrap();
+        assert_eq!(new.settings.len(), 18 + CURSOR_KEYS.len());
+        for (key, value) in &old.settings {
+            assert_eq!(&new.settings[key], value, "{key:?} must not be replaced");
+        }
+        assert_eq!(new.wallpaper, old.wallpaper);
+
+        let report = restore_original(&mut backend, &store).unwrap().unwrap();
+        assert!(!report.has_failures());
+        assert_eq!(backend.state(), &original);
+    }
+
+    #[test]
+    fn windows_default_cursors_clean_up_pin_and_person() {
+        let (_tmp, store, mut backend, presets) = setup();
+        apply_preset(&mut backend, &store, &presets[0], &ApplyOptions::default()).unwrap();
+        assert!(matches!(
+            backend.read(SettingKey::CursorPin),
+            Captured::Value(_)
+        ));
+        let preset = with_cursor(&presets[1], CursorSpec::WindowsDefault);
+        apply_preset(&mut backend, &store, &preset, &ApplyOptions::default()).unwrap();
+        assert_eq!(backend.read(SettingKey::CursorPin), Captured::Absent);
+        assert_eq!(backend.read(SettingKey::CursorPerson), Captured::Absent);
+        assert_eq!(
+            arrow(&backend),
+            Captured::Value(SettingValue::ExpandStr(
+                r"%SystemRoot%\cursors\aero_arrow.cur".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn expand_str_survives_snapshot_json() {
+        let mut snap = Snapshot::new(1);
+        snap.settings.insert(
+            SettingKey::CursorSizeNWSE,
+            Captured::Value(SettingValue::ExpandStr(
+                r"%SystemRoot%\cursors\x.cur".into(),
+            )),
+        );
+        snap.settings
+            .insert(SettingKey::CursorPin, Captured::Absent);
+        let json = serde_json::to_string(&snap).unwrap();
+        assert!(json.contains("\"expand_str\""), "{json}");
+        assert!(json.contains("cursor_size_nwse"), "{json}");
+        assert_eq!(serde_json::from_str::<Snapshot>(&json).unwrap(), snap);
     }
 }

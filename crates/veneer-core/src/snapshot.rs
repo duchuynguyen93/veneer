@@ -44,6 +44,32 @@ pub enum SettingKey {
     TaskbarAutohide,
     ClientAreaAnimation,
     MinAnimate,
+    // `HKCU\Control Panel\Cursors`: one value per role, the scheme name (the key's default
+    // value) and where the scheme came from.
+    CursorScheme,
+    CursorSchemeSource,
+    CursorArrow,
+    CursorHelp,
+    CursorAppStarting,
+    CursorWait,
+    CursorCrosshair,
+    CursorIBeam,
+    #[serde(rename = "cursor_nw_pen")]
+    CursorNWPen,
+    CursorNo,
+    #[serde(rename = "cursor_size_ns")]
+    CursorSizeNS,
+    #[serde(rename = "cursor_size_we")]
+    CursorSizeWE,
+    #[serde(rename = "cursor_size_nwse")]
+    CursorSizeNWSE,
+    #[serde(rename = "cursor_size_nesw")]
+    CursorSizeNESW,
+    CursorSizeAll,
+    CursorUpArrow,
+    CursorHand,
+    CursorPin,
+    CursorPerson,
 }
 
 /// A group of settings the user can ask Veneer to leave alone ("Keep mine").
@@ -57,11 +83,18 @@ pub enum LockCategory {
     Taskbar,
     /// Transparency + animations.
     Effects,
+    /// Mouse cursors.
+    Cursors,
 }
 
 impl LockCategory {
-    pub const ALL: [LockCategory; 4] =
-        [Self::Wallpaper, Self::Colors, Self::Taskbar, Self::Effects];
+    pub const ALL: [LockCategory; 5] = [
+        Self::Wallpaper,
+        Self::Colors,
+        Self::Taskbar,
+        Self::Effects,
+        Self::Cursors,
+    ];
 }
 
 impl SettingKey {
@@ -86,7 +119,31 @@ impl SettingKey {
             | Self::TaskbarDa
             | Self::SearchMode
             | Self::TaskbarAutohide => LockCategory::Taskbar,
+            Self::CursorScheme
+            | Self::CursorSchemeSource
+            | Self::CursorArrow
+            | Self::CursorHelp
+            | Self::CursorAppStarting
+            | Self::CursorWait
+            | Self::CursorCrosshair
+            | Self::CursorIBeam
+            | Self::CursorNWPen
+            | Self::CursorNo
+            | Self::CursorSizeNS
+            | Self::CursorSizeWE
+            | Self::CursorSizeNWSE
+            | Self::CursorSizeNESW
+            | Self::CursorSizeAll
+            | Self::CursorUpArrow
+            | Self::CursorHand
+            | Self::CursorPin
+            | Self::CursorPerson => LockCategory::Cursors,
         }
+    }
+
+    /// Every key under `HKCU\Control Panel\Cursors`: the scheme name, its source and one per role.
+    pub fn is_cursor(self) -> bool {
+        self.category() == LockCategory::Cursors
     }
 
     /// The report line this key belongs to.
@@ -108,6 +165,25 @@ impl SettingKey {
             Self::SearchMode => K::Search,
             Self::TaskbarAutohide => K::AutoHide,
             Self::ClientAreaAnimation | Self::MinAnimate => K::Animations,
+            Self::CursorScheme
+            | Self::CursorSchemeSource
+            | Self::CursorArrow
+            | Self::CursorHelp
+            | Self::CursorAppStarting
+            | Self::CursorWait
+            | Self::CursorCrosshair
+            | Self::CursorIBeam
+            | Self::CursorNWPen
+            | Self::CursorNo
+            | Self::CursorSizeNS
+            | Self::CursorSizeWE
+            | Self::CursorSizeNWSE
+            | Self::CursorSizeNESW
+            | Self::CursorSizeAll
+            | Self::CursorUpArrow
+            | Self::CursorHand
+            | Self::CursorPin
+            | Self::CursorPerson => K::Cursors,
         }
     }
 
@@ -124,6 +200,9 @@ impl SettingKey {
 pub enum SettingValue {
     Dword(u32),
     Str(String),
+    /// `REG_EXPAND_SZ`, kept as read (`%SystemRoot%` is not expanded) so Restore writes the same
+    /// type back.
+    ExpandStr(String),
     Binary(Vec<u8>),
     Bool(bool),
     /// Write-only: "this number, in whatever type the value already has" (a string for

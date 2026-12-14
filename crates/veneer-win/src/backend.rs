@@ -97,7 +97,7 @@ impl Default for WinBackend {
     }
 }
 
-pub const ALL_KEYS: [SettingKey; 18] = [
+pub const ALL_KEYS: [SettingKey; 37] = [
     SettingKey::AppsLight,
     SettingKey::SystemLight,
     SettingKey::EnableTransparency,
@@ -116,6 +116,25 @@ pub const ALL_KEYS: [SettingKey; 18] = [
     SettingKey::TaskbarAutohide,
     SettingKey::ClientAreaAnimation,
     SettingKey::MinAnimate,
+    SettingKey::CursorScheme,
+    SettingKey::CursorSchemeSource,
+    SettingKey::CursorArrow,
+    SettingKey::CursorHelp,
+    SettingKey::CursorAppStarting,
+    SettingKey::CursorWait,
+    SettingKey::CursorCrosshair,
+    SettingKey::CursorIBeam,
+    SettingKey::CursorNWPen,
+    SettingKey::CursorNo,
+    SettingKey::CursorSizeNS,
+    SettingKey::CursorSizeWE,
+    SettingKey::CursorSizeNWSE,
+    SettingKey::CursorSizeNESW,
+    SettingKey::CursorSizeAll,
+    SettingKey::CursorUpArrow,
+    SettingKey::CursorHand,
+    SettingKey::CursorPin,
+    SettingKey::CursorPerson,
 ];
 
 fn bool_of(value: Option<&SettingValue>) -> Result<bool, BackendError> {
@@ -317,6 +336,13 @@ impl Backend for WinBackend {
 
     fn notify_changed(&mut self) {
         shell::broadcast_setting_change();
+    }
+
+    fn notify_cursors_changed(&mut self) {
+        // Failing only means the new cursors show after the next sign-in.
+        if let Err(e) = shell::reload_cursors() {
+            log::warn!("SPI_SETCURSORS failed: {}", describe(&e));
+        }
     }
 
     fn wallpaper_fallback_source(&self) -> Option<PathBuf> {

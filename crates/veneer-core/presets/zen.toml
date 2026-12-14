@@ -16,6 +16,13 @@ search = "hidden"
 show_task_view = false
 show_widgets = false
 
+[look.cursor]
+kind = "generated"
+style = "rounded"
+fill = "#3A3F3B"
+outline = "#FFFFFF"
+accent = "#6B7B6E"
+
 [look.wallpaper]
 kind = "solid"
 color = "#E9E6DF"

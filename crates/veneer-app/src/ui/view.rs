@@ -825,6 +825,33 @@ impl VeneerApp {
         ))
     }
 
+    /// A problem or a note with an OK button.
+    fn message_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let m = self.message.as_ref()?;
+        let (glyph, color) = if m.error {
+            ("triangle-alert", theme::color(theme::DANGER))
+        } else {
+            ("info", theme::color(theme::TEXT_2))
+        };
+        Some(
+            self.dialog_frame(
+                glyph,
+                color,
+                m.title.clone(),
+                m.lines
+                    .iter()
+                    .map(|l| self.dialog_text(l.clone(), theme::TEXT_2))
+                    .collect(),
+                vec![self.dialog_button(
+                    "message-ok",
+                    self.tr("ui.message.ok"),
+                    Some(self.accent_now()),
+                    Box::new(cx.listener(|this, _, _, cx| this.close_message(cx))),
+                )],
+            ),
+        )
+    }
+
     fn delete_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
         let ix = self.confirm_delete?;
         let name = self.presets.get(ix)?.name.clone();
@@ -963,6 +990,7 @@ impl Render for VeneerApp {
             .children(self.import_dialog(cx))
             .children(self.delete_dialog(cx))
             .children(self.export_dialog(cx))
+            .children(self.message_dialog(cx))
             .children(self.toast_pill())
     }
 }

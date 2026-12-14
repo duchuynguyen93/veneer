@@ -34,6 +34,8 @@ impl Reason {
     pub const SNAPSHOT_LOST: &'static str = "reason.snapshot_lost";
     /// The wallpaper is a slideshow or Spotlight and the user did not ask to replace it.
     pub const WALLPAPER_SLIDESHOW: &'static str = "reason.wallpaper_slideshow";
+    /// Windows high contrast is on: it owns the cursors.
+    pub const HIGH_CONTRAST: &'static str = "reason.high_contrast";
 
     pub fn new(key: &'static str) -> Self {
         Reason { key, detail: None }
@@ -69,6 +71,7 @@ pub enum ApplyItemKind {
     TaskView,
     Widgets,
     Wallpaper,
+    Cursors,
     Snapshot,
     Restore,
     RestartExplorer,
@@ -89,6 +92,7 @@ impl ApplyItemKind {
             Self::TaskView => "report.task_view",
             Self::Widgets => "report.widgets",
             Self::Wallpaper => "report.wallpaper",
+            Self::Cursors => "report.cursors",
             Self::Snapshot => "report.snapshot",
             Self::Restore => "report.restore",
             Self::RestartExplorer => "report.restart_explorer",
@@ -96,7 +100,7 @@ impl ApplyItemKind {
         }
     }
 
-    pub const ALL: [ApplyItemKind; 15] = [
+    pub const ALL: [ApplyItemKind; 16] = [
         Self::ThemeMode,
         Self::AccentColor,
         Self::AccentSurfaces,
@@ -108,6 +112,7 @@ impl ApplyItemKind {
         Self::TaskView,
         Self::Widgets,
         Self::Wallpaper,
+        Self::Cursors,
         Self::Snapshot,
         Self::Restore,
         Self::RestartExplorer,
@@ -281,6 +286,9 @@ pub trait Backend {
     /// Called after an apply or a restore: tell the running system its settings changed
     /// (a `WM_SETTINGCHANGE` broadcast on Windows).
     fn notify_changed(&mut self) {}
+    /// Called once after cursor values were written or restored: make the system reload its
+    /// cursors (`SPI_SETCURSORS` on Windows).
+    fn notify_cursors_changed(&mut self) {}
     /// A file that still holds the current wallpaper's pixels when the wallpaper's own file is
     /// gone (`TranscodedWallpaper` on Windows). Only used to make the backup copy.
     fn wallpaper_fallback_source(&self) -> Option<PathBuf> {
@@ -361,12 +369,14 @@ pub struct MockBackend {
 }
 
 impl MockBackend {
-    /// A fresh default Windows 11 install: light, accent #0078D4, taskbar centred, no wallpaper
-    /// recorded.
+    /// A fresh default Windows 11 install: light, accent #0078D4, taskbar centred, the stock
+    /// cursor scheme, no wallpaper recorded.
     pub fn new() -> Self {
         let settings = look_values(&SystemLook::windows_default())
             .into_iter()
-            .map(|(k, v)| (k, Captured::Value(v.normalized())))
+            .map(|(k, v)| (k, Some(v)))
+            .chain(crate::cursor::windows_default_values())
+            .filter_map(|(k, v)| Some((k, Captured::Value(v?.normalized()))))
             .collect();
         Self::with_state(MockState {
             settings,
