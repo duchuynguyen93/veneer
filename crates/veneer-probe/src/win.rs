@@ -1,5 +1,7 @@
 //! The Windows-only part of the probe.
 
+mod dwm;
+
 use std::fs::File;
 use std::io::{self, BufRead, Write};
 use std::thread::sleep;
@@ -56,6 +58,11 @@ fn yes(answer: &str) -> bool {
 
 pub fn run() {
     set_dpi_awareness();
+    // The child of `dwm`: no report file, stdout carries the handshake.
+    if std::env::args().nth(1).as_deref() == Some("host-window") {
+        dwm::host_window();
+        return;
+    }
     let mut out = match Out::new() {
         Ok(o) => o,
         Err(e) => {
@@ -67,9 +74,10 @@ pub fn run() {
         None => report(&mut out),
         Some("diff") => diff(&mut out),
         Some("live") => live(&mut out),
+        Some("dwm") => dwm::run(&mut out),
         Some(other) => {
             out.line(&format!(
-                "unknown mode {other:?}; use: veneer-probe [diff|live]"
+                "unknown mode {other:?}; use: veneer-probe [diff|live|dwm]"
             ));
             std::process::exit(2);
         }
@@ -83,6 +91,61 @@ fn report(out: &mut Out) {
         env!("CARGO_PKG_VERSION")
     ));
     out.line(&diag::report());
+    cursors(out);
+}
+
+/// Raw dump of the cursor scheme: names, registry types, values with `%vars%` left unexpanded.
+fn cursors(out: &mut Out) {
+    use windows_registry::{CURRENT_USER, Type};
+    let ty_name = |t: Type| match t {
+        Type::U32 => "REG_DWORD".to_string(),
+        Type::U64 => "REG_QWORD".to_string(),
+        Type::String => "REG_SZ".to_string(),
+        Type::ExpandString => "REG_EXPAND_SZ".to_string(),
+        Type::MultiString => "REG_MULTI_SZ".to_string(),
+        Type::Bytes => "REG_BINARY".to_string(),
+        Type::Other(n) => format!("type {n}"),
+    };
+    let show = |name: &str, v: &windows_registry::Value| {
+        let data = match v.ty() {
+            Type::U32 if v.len() >= 4 => {
+                let n = u32::from_le_bytes([v[0], v[1], v[2], v[3]]);
+                format!("{n} (0x{n:08X})")
+            }
+            Type::String | Type::ExpandString | Type::MultiString => {
+                format!("{:?}", String::from_utf16_lossy(v.as_wide()))
+            }
+            _ => format!("{:02X?}", &**v),
+        };
+        let name = if name.is_empty() { "(Default)" } else { name };
+        format!("  {name} [{}] = {data}", ty_name(v.ty()))
+    };
+    for path in [
+        r"Control Panel\Cursors",
+        r"Software\Microsoft\Accessibility",
+    ] {
+        out.line(&format!("\nHKCU\\{path} (raw, not expanded)"));
+        let key = match CURRENT_USER.open(path) {
+            Ok(k) => k,
+            Err(e) => {
+                out.line(&format!("  cannot open: {e}"));
+                continue;
+            }
+        };
+        let accessibility = path.ends_with("Accessibility");
+        match key.values() {
+            Ok(values) => {
+                for (name, v) in values {
+                    if !accessibility
+                        || ["CursorType", "CursorSize", "CursorColor"].contains(&name.as_str())
+                    {
+                        out.line(&show(&name, &v));
+                    }
+                }
+            }
+            Err(e) => out.line(&format!("  cannot list values: {e}")),
+        }
+    }
 }
 
 fn diff(out: &mut Out) {
