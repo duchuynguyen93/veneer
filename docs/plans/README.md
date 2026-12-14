@@ -101,9 +101,22 @@ Model (`ShellSpec.bar`): `edge` (bottom/top/left/right), `thickness` px 28–96,
   trait Backend, MockBackend), `veneer-app` (giao diện GPUI chạy với MockBackend), CI macOS + Windows.
 - **M1** — `veneer-win`: backend thật cho tầng 1 (trừ con trỏ, âm thanh), snapshot gốc + restore, test
   khứ hồi registry trên CI Windows. → user chạy thử trên PC.
-- **M1.5** — agent nền tối thiểu (khay, mutex, tự chạy) + thuộc tính DWM cho cửa sổ app khác + con trỏ sinh bằng code.
+- **M1.5** — gói theme `.veneer` (nhập/xuất), con trỏ sinh bằng code, agent nền (khay, mutex, tự chạy) +
+  kiểu cửa sổ app khác qua DWM. Chi tiết: `M1.5-packs-cursors-agent.md`. (v0.1.0 đã phát hành trước mốc này.)
+- **M1.6** — kho theme online: repo GitHub public `veneer-themes` + `index.json`, app tải danh sách và nhập,
+  góp theme bằng PR. Thay cho kho theme bán tiền.
 - **M2** — spike engine tầng 3: DLL XAML Diagnostics làm taskbar trong suốt + bo góc trên máy thật.
   Kết quả quyết định dock là taskbar thật được tạo dáng hay cửa sổ GPUI riêng.
-- **M3** — tiến trình nền + icon khay, widget desktop (đồng hồ, lịch, CPU/GPU/RAM, nhạc đang phát).
+- **M2.5** — hình nền động (kiểu DeskScapes): shader GPUI vẽ sau icon desktop (cửa sổ con của WorkerW),
+  tự dừng khi có app toàn màn hình / chạy pin.
+- **M3** — widget desktop (đồng hồ, lịch, CPU/GPU/RAM, nhạc đang phát) chạy trong agent.
 - **M4** — dock + thanh trên đỉnh (theo kết quả M2), tinh chỉnh tầng 3 đầy đủ.
-- **M5** — con trỏ + bộ âm thanh sinh bằng code, bộ cài, tự chạy cùng Windows.
+- **M5** — bộ âm thanh sinh bằng code, bộ icon (kiểu IconPackager), ký số exe (SignPath cho OSS).
+- **M6** — Fences: gom icon desktop vào ô, cuộn, gập.
+- **M7** — Start riêng: launcher GPUI mở bằng phím Win, ẩn nút Start gốc qua engine.
+- **M8** — skin thanh tiêu đề thật (nút ─ □ × riêng) — rủi ro cao, chỉ bật khi user tự chọn, có danh sách loại trừ game.
+
+## Mốc tham chiếu: Stardock Object Desktop
+
+DeskScapes → M2.5 · CursorFX → M1.5 · SoundPackager, IconPackager → M5 · ObjectDock → M4 · Fences → M6 ·
+Start11 → M7 · WindowBlinds/Curtains → M1.5 (màu/bo/nền qua DWM) + M8 (skin thật) · kho theme WinCustomize → M1.6.
