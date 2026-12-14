@@ -294,8 +294,8 @@ fn generated_cursors_load_with_the_right_hotspot() {
         }
     }
     eprintln!("loaded {loaded} cursor files");
-    assert_eq!(loaded, 3 * CursorRole::ALL.len());
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert_eq!(loaded, 3 * CursorRole::ALL.len());
 }
 
 /// A second launch hands its argument to the first and is told to quit.
