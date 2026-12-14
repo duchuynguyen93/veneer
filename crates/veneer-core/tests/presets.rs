@@ -244,3 +244,67 @@ fn a_cursor_edit_is_stored_as_an_override() {
     assert_eq!(ov.cursor, Some(CursorSpec::WindowsDefault));
     assert_eq!(ov.resolve(&base), edited);
 }
+
+#[test]
+fn builtin_window_styles_match_the_plan() {
+    use veneer_core::{Backdrop, BorderStyle, CaptionStyle, CornerStyle, ThemeMode};
+    let presets = builtin();
+    let by = |id: &str| presets.iter().find(|p| p.id == id).unwrap();
+    assert_eq!(by("orchard").windows.corners, CornerStyle::Round);
+    assert_eq!(by("orchard").windows.border, BorderStyle::None);
+    assert_eq!(by("orchard").windows.backdrop, Backdrop::Mica);
+    assert_eq!(by("overclock").windows.border, BorderStyle::Accent);
+    assert_eq!(by("liquid-glass").windows.backdrop, Backdrop::Acrylic);
+    assert_eq!(by("zen").windows.border, BorderStyle::None);
+    assert_eq!(by("retro-95").windows.corners, CornerStyle::Square);
+    assert_eq!(
+        by("retro-95").windows.caption,
+        CaptionStyle::Color(Rgb(0x00, 0x00, 0x80))
+    );
+    assert_eq!(by("neon-tokyo").windows.border, BorderStyle::Accent);
+    assert_eq!(by("paper").windows.corners, CornerStyle::Small);
+    assert_eq!(
+        by("nordic").windows.caption,
+        CaptionStyle::Color(Rgb(0x2E, 0x34, 0x40))
+    );
+    for p in &presets {
+        assert!(!p.windows.is_default(), "{}", p.id);
+        assert_eq!(
+            p.windows.dark_title,
+            p.look.apps_mode == ThemeMode::Dark,
+            "{}",
+            p.id
+        );
+    }
+}
+
+#[test]
+fn window_style_edits_are_stored_as_overrides_and_the_agent_file_round_trips() {
+    use veneer_core::{
+        Backdrop, BorderStyle, CornerStyle, PresetOverride, Store, WindowStyleConfig,
+    };
+    let base = builtin().into_iter().find(|p| p.id == "zen").unwrap();
+    let mut edited = base.clone();
+    edited.windows.corners = CornerStyle::Square;
+    edited.windows.border = BorderStyle::Color(Rgb(1, 2, 3));
+    edited.windows.backdrop = Backdrop::Tabbed;
+    edited.windows.dark_title = true;
+    let ov = PresetOverride::diff(&base, &edited);
+    assert_eq!(ov.window_corners, Some(CornerStyle::Square));
+    assert_eq!(ov.window_caption, None, "unchanged fields are not stored");
+    assert_eq!(ov.resolve(&base), edited);
+    let json = serde_json::to_string(&ov).unwrap();
+    assert_eq!(serde_json::from_str::<PresetOverride>(&json).unwrap(), ov);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path());
+    assert_eq!(store.load_window_style(), None);
+    let cfg = WindowStyleConfig {
+        enabled: true,
+        style: edited.windows,
+        accent: edited.look.accent,
+        exclude: vec!["game.exe".into()],
+    };
+    store.save_window_style(&cfg).unwrap();
+    assert_eq!(store.load_window_style(), Some(cfg));
+}

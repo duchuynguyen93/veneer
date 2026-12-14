@@ -12,6 +12,7 @@ pub mod presets;
 pub mod snapshot;
 pub mod store;
 pub mod wallpaper;
+pub mod window_style;
 pub mod worker;
 
 pub use accent::{
@@ -28,8 +29,9 @@ pub use engine::{
 };
 pub use error::{BackendError, CoreError};
 pub use model::{
-    BarAlign, BarEdge, BarSpec, CursorSpec, CursorStyle, Preset, Rgb, SearchMode, ShellSpec,
-    SystemLook, TaskbarAlign, ThemeMode, Tweaks, WidgetKind,
+    Backdrop, BarAlign, BarEdge, BarSpec, BorderStyle, CaptionStyle, CornerStyle, CursorSpec,
+    CursorStyle, Preset, Rgb, SearchMode, ShellSpec, SystemLook, TaskbarAlign, ThemeMode, Tweaks,
+    WidgetKind, WindowStyle,
 };
 pub use snapshot::{
     Captured, LockCategory, RestoreTarget, SettingKey, SettingValue, Snapshot, WallpaperKind,
@@ -37,4 +39,5 @@ pub use snapshot::{
 };
 pub use store::{PresetOverride, Settings, Store};
 pub use wallpaper::{WallpaperSpec, render};
+pub use window_style::{DwmValues, WindowInfo, WindowStyleConfig};
 pub use worker::BackendWorker;

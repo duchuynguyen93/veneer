@@ -37,3 +37,7 @@ glow = 0.0
 
 [shell]
 widgets = ["calendar"]
+
+[windows]
+corners = "small"
+border = "none"

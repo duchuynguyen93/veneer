@@ -40,3 +40,7 @@ widgets = ["clock"]
 
 [shell.bar]
 align = "start"
+
+[windows]
+corners = "square"
+caption = { color = "#000080" }

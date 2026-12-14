@@ -85,15 +85,18 @@ pub enum LockCategory {
     Effects,
     /// Mouse cursors.
     Cursors,
+    /// How other apps' windows look (corners, borders, title bars).
+    Windows,
 }
 
 impl LockCategory {
-    pub const ALL: [LockCategory; 5] = [
+    pub const ALL: [LockCategory; 6] = [
         Self::Wallpaper,
         Self::Colors,
         Self::Taskbar,
         Self::Effects,
         Self::Cursors,
+        Self::Windows,
     ];
 }
 

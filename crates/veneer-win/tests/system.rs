@@ -325,3 +325,53 @@ fn second_instance_hands_its_argument_over() {
     ));
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).as_deref(), Ok(""));
 }
+
+/// Another process's window is styled through the very calls the agent makes: set, read back,
+/// reset. (The host window lives on a thread of this process; DWM treats it like any other
+/// window, and the agent test in `veneer-app` covers the real cross-process path.)
+#[test]
+fn window_style_sets_and_resets_dwm_attributes() {
+    use veneer_core::window_style::{
+        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+        resolve, should_style,
+    };
+    use veneer_core::{Backdrop, BorderStyle, CaptionStyle, CornerStyle, Rgb, WindowStyle};
+    use veneer_win::host_window::HostWindow;
+    use veneer_win::window_style::{apply_values, get_attribute, window_info};
+
+    if !enabled() {
+        eprintln!("skipped: set VENEER_SYSTEM_TESTS=1 to run");
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let host = HostWindow::new();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let hwnd = host.hwnd();
+
+    // Seen from another process the window passes the agent's rules.
+    let info = window_info(hwnd, 0);
+    eprintln!("host window: {info:?}");
+    assert!(should_style(&info, &[]), "{info:?}");
+    assert!(!should_style(&window_info(hwnd, std::process::id()), &[]));
+
+    let style = WindowStyle {
+        corners: CornerStyle::Round,
+        border: BorderStyle::Color(Rgb(0xFF, 0x00, 0xFF)),
+        caption: CaptionStyle::Color(Rgb(0x00, 0x20, 0x40)),
+        backdrop: Backdrop::Acrylic,
+        dark_title: true,
+    };
+    let values = resolve(&style, Rgb(0x0A, 0x84, 0xFF));
+    let refused = apply_values(hwnd, &values);
+    assert!(refused.is_empty(), "Windows refused: {refused:?}");
+    let read = |attr| get_attribute(hwnd, attr).expect("readable attribute");
+    assert_eq!(read(DWMWA_WINDOW_CORNER_PREFERENCE), 2);
+    assert_eq!(read(DWMWA_SYSTEMBACKDROP_TYPE), 3);
+    assert_eq!(read(DWMWA_USE_IMMERSIVE_DARK_MODE), 1);
+
+    let refused = apply_values(hwnd, &values.reset());
+    assert!(refused.is_empty(), "Windows refused the reset: {refused:?}");
+    assert_eq!(read(DWMWA_WINDOW_CORNER_PREFERENCE), 0);
+    assert_eq!(read(DWMWA_SYSTEMBACKDROP_TYPE), 0);
+    assert_eq!(read(DWMWA_USE_IMMERSIVE_DARK_MODE), 0);
+}

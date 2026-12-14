@@ -14,12 +14,13 @@ use crate::backend::{
 };
 use crate::cursor::{self, CURSOR_KEYS, CursorLook, CursorRole, CursorWrite};
 use crate::error::CoreError;
-use crate::model::{CursorSpec, Preset, SystemLook};
+use crate::model::{CursorSpec, Preset, SystemLook, WindowStyle};
 use crate::snapshot::{
     Captured, LockCategory, SettingKey, SettingValue, Snapshot, WallpaperKind, WallpaperOriginal,
 };
 use crate::store::Store;
 use crate::wallpaper::{self, WallpaperSpec};
+use crate::window_style::WindowStyleConfig;
 
 /// What the user asked for beyond the preset itself.
 #[derive(Clone, Debug, Default)]
@@ -28,6 +29,8 @@ pub struct ApplyOptions {
     pub locked: BTreeSet<LockCategory>,
     /// Replace a slideshow or Spotlight background too.
     pub replace_slideshow: bool,
+    /// Executables the window-style agent leaves alone (from the settings).
+    pub window_exclude: Vec<String>,
 }
 
 /// Size used when the backend cannot list monitors.
@@ -482,7 +485,15 @@ pub fn apply_preset(
     preset: &Preset,
     opts: &ApplyOptions,
 ) -> Result<ApplyReport, CoreError> {
-    apply_look(backend, store, &preset.id, &preset.look, opts, Mode::Normal)
+    apply_look(
+        backend,
+        store,
+        &preset.id,
+        &preset.look,
+        &preset.windows,
+        opts,
+        Mode::Normal,
+    )
 }
 
 /// Like [`apply_preset`], but when the snapshot is lost it takes the current look as the new
@@ -493,7 +504,15 @@ pub fn apply_preset_force_new_snapshot(
     preset: &Preset,
     opts: &ApplyOptions,
 ) -> Result<ApplyReport, CoreError> {
-    apply_look(backend, store, &preset.id, &preset.look, opts, Mode::Force)
+    apply_look(
+        backend,
+        store,
+        &preset.id,
+        &preset.look,
+        &preset.windows,
+        opts,
+        Mode::Force,
+    )
 }
 
 fn apply_look(
@@ -501,6 +520,7 @@ fn apply_look(
     store: &Store,
     id: &str,
     look: &SystemLook,
+    windows: &WindowStyle,
     opts: &ApplyOptions,
     mode: Mode,
 ) -> Result<ApplyReport, CoreError> {
@@ -575,6 +595,9 @@ fn apply_look(
             prune_cursors(store, look.as_ref());
         }
     }
+    if let Some(outcome) = window_style_outcome(backend, look, windows, opts, &locked, mode) {
+        extra.push((ApplyItemKind::WindowStyle, outcome));
+    }
     backend.notify_changed();
     let needs_restart = report.needs_explorer_restart;
     let clean = !report.has_failures();
@@ -594,6 +617,35 @@ fn apply_look(
     Ok(report)
 }
 
+/// Hands the preset's window style to the agent. `Reset` switches styling off; a locked category
+/// leaves the agent's config as it is. `None` when there is nothing worth reporting.
+fn window_style_outcome(
+    backend: &mut dyn Backend,
+    look: &SystemLook,
+    windows: &WindowStyle,
+    opts: &ApplyOptions,
+    locked: &BTreeSet<LockCategory>,
+    mode: Mode,
+) -> Option<Outcome> {
+    if mode == Mode::Reset {
+        // Part of the way back to the Windows default; only a failure is news.
+        return match backend.set_window_style(None) {
+            Outcome::Ok => None,
+            other => Some(other),
+        };
+    }
+    if locked.contains(&LockCategory::Windows) {
+        return Some(Outcome::Skipped(Reason::new(Reason::LOCKED)));
+    }
+    let cfg = WindowStyleConfig {
+        enabled: !windows.is_default(),
+        style: *windows,
+        accent: look.accent,
+        exclude: opts.window_exclude.clone(),
+    };
+    Some(backend.set_window_style(Some(&cfg)))
+}
+
 /// "Reset to Windows default": captures originals first (so Restore still works), then applies
 /// the factory look. Needs no prior snapshot of its own; when the snapshot was lost it still
 /// runs, captures nothing and says so in the report.
@@ -606,6 +658,7 @@ pub fn reset_to_windows_default(
         store,
         "windows-default",
         &SystemLook::windows_default(),
+        &WindowStyle::default(),
         &ApplyOptions::default(),
         Mode::Reset,
     )
@@ -620,7 +673,19 @@ pub fn restore_original(
     let Some(snap) = store.original_snapshot()? else {
         return Ok(None);
     };
-    let report = backend.restore(&snap);
+    let mut report = backend.restore(&snap);
+    // Not in the snapshot: the Windows default is "no attributes set". Only a failure shows.
+    let windows = backend.set_window_style(None);
+    if windows != Outcome::Ok {
+        report = build_report(
+            report
+                .items
+                .into_iter()
+                .map(|i| (i.item, i.outcome))
+                .chain([(ApplyItemKind::WindowStyle, windows)]),
+            report.needs_explorer_restart,
+        );
+    }
     if snap.settings.keys().any(|k| k.is_cursor()) {
         backend.notify_cursors_changed();
     }
@@ -1628,5 +1693,74 @@ mod tests {
         assert!(json.contains("\"expand_str\""), "{json}");
         assert!(json.contains("cursor_size_nwse"), "{json}");
         assert_eq!(serde_json::from_str::<Snapshot>(&json).unwrap(), snap);
+    }
+
+    fn window_cfg(b: &MockBackend) -> Option<crate::WindowStyleConfig> {
+        b.window_style().cloned()
+    }
+
+    #[test]
+    fn apply_hands_the_window_style_to_the_agent() {
+        let (_tmp, store, mut backend, presets) = setup();
+        let orchard = &presets[0];
+        let opts = ApplyOptions {
+            window_exclude: vec!["game.exe".into()],
+            ..Default::default()
+        };
+        let report = apply_preset(&mut backend, &store, orchard, &opts).unwrap();
+        assert_eq!(item(&report, ApplyItemKind::WindowStyle), &Outcome::Ok);
+        let cfg = window_cfg(&backend).expect("config handed over");
+        assert!(cfg.enabled);
+        assert_eq!(cfg.style, orchard.windows);
+        assert_eq!(cfg.accent, orchard.look.accent);
+        assert_eq!(cfg.exclude, vec!["game.exe".to_string()]);
+    }
+
+    #[test]
+    fn a_preset_without_window_style_turns_the_agent_config_off() {
+        let (_tmp, store, mut backend, presets) = setup();
+        apply_preset(&mut backend, &store, &presets[0], &ApplyOptions::default()).unwrap();
+        let mut plain = presets[1].clone();
+        plain.windows = crate::WindowStyle::default();
+        apply_preset(&mut backend, &store, &plain, &ApplyOptions::default()).unwrap();
+        let cfg = window_cfg(&backend).expect("a config, switched off");
+        assert!(!cfg.enabled);
+    }
+
+    #[test]
+    fn locked_windows_leave_the_agent_config_alone() {
+        let (_tmp, store, mut backend, presets) = setup();
+        apply_preset(&mut backend, &store, &presets[0], &ApplyOptions::default()).unwrap();
+        let before = window_cfg(&backend);
+        let opts = ApplyOptions {
+            locked: [LockCategory::Windows].into(),
+            ..Default::default()
+        };
+        let report = apply_preset(&mut backend, &store, &presets[4], &opts).unwrap();
+        assert_eq!(
+            item(&report, ApplyItemKind::WindowStyle),
+            &Outcome::Skipped(Reason::new(Reason::LOCKED))
+        );
+        assert_eq!(window_cfg(&backend), before);
+    }
+
+    #[test]
+    fn restore_and_reset_turn_window_styling_off() {
+        let (_tmp, store, mut backend, presets) = setup();
+        apply_preset(&mut backend, &store, &presets[0], &ApplyOptions::default()).unwrap();
+        assert!(window_cfg(&backend).is_some());
+        let report = restore_original(&mut backend, &store).unwrap().unwrap();
+        assert!(!report.has_failures());
+        assert_eq!(window_cfg(&backend), None);
+
+        apply_preset(&mut backend, &store, &presets[0], &ApplyOptions::default()).unwrap();
+        let locked = ApplyOptions {
+            locked: LockCategory::ALL.into(),
+            ..Default::default()
+        };
+        let _ = apply_preset(&mut backend, &store, &presets[1], &locked);
+        let report = reset_to_windows_default(&mut backend, &store).unwrap();
+        assert!(!report.has_failures());
+        assert_eq!(window_cfg(&backend), None, "reset ignores Keep mine");
     }
 }

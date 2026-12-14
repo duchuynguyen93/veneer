@@ -37,3 +37,7 @@ glow = 0.0
 
 [shell]
 widgets = []
+
+[windows]
+corners = "round"
+border = "none"

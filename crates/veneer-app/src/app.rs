@@ -53,11 +53,11 @@ pub fn all_presets(store: &Store) -> Vec<Preset> {
 
 /// The Windows backend on Windows, the in-memory mock elsewhere or when `VENEER_MOCK=1`.
 /// Call it on the thread that will use the backend.
-pub fn make_backend() -> Box<dyn Backend> {
+pub fn make_backend(store: Store) -> Box<dyn Backend> {
     if std::env::var("VENEER_MOCK").is_ok_and(|v| v == "1") {
         return Box::new(MockBackend::new());
     }
-    veneer_win::new_backend().unwrap_or_else(|| Box::new(MockBackend::new()))
+    veneer_win::new_backend(store).unwrap_or_else(|| Box::new(MockBackend::new()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -271,7 +271,13 @@ impl VeneerApp {
             .as_ref()
             .and_then(|id| presets.iter().position(|p| &p.id == id))
             .unwrap_or(0);
-        let backend: SharedBackend = Arc::new(BackendWorker::spawn(make_backend, store.clone()));
+        let backend: SharedBackend = Arc::new(BackendWorker::spawn(
+            {
+                let store = store.clone();
+                move || make_backend(store)
+            },
+            store.clone(),
+        ));
         let has_snapshot = store.original_snapshot().ok().flatten().is_some();
         let lang = settings
             .language
@@ -1170,6 +1176,7 @@ impl VeneerApp {
                                 "wallpaper" => LockCategory::Wallpaper,
                                 "colors" => LockCategory::Colors,
                                 "taskbar" => LockCategory::Taskbar,
+                                "windows" => LockCategory::Windows,
                                 _ => LockCategory::Effects,
                             };
                             this.toggle_lock(cat, true, cx);

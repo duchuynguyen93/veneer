@@ -20,6 +20,12 @@ Usage:
   veneer restore                 put the PC back as it was before Veneer
   veneer reset                   reset to the Windows default look
   veneer status                  Windows build, snapshot, marker, selected preset
+  veneer exclude list            executables whose windows the tray agent never restyles
+  veneer exclude add <exe>       leave <exe> (a file name such as game.exe) alone
+  veneer exclude remove <exe>    style <exe> again
+  veneer agent                   run the background agent (tray icon + window styling); the app
+                                 starts it by itself when a theme styles other apps' windows
+  veneer agent --shutdown        stop the agent and give the windows their normal look back
   veneer import <file.veneer>    add a theme pack to your presets
   veneer export <preset-id> <file.veneer> [--author NAME]
                                  save a preset, with your tweaks, as a shareable theme pack
@@ -82,7 +88,7 @@ pub fn run(args: &[String]) -> i32 {
     }
     if !matches!(
         command,
-        "apply" | "restore" | "reset" | "status" | "import" | "export"
+        "apply" | "restore" | "reset" | "status" | "import" | "export" | "exclude" | "agent"
     ) {
         eprintln!("unknown command {command:?}\n\n{USAGE}");
         return 2;
@@ -91,9 +97,11 @@ pub fn run(args: &[String]) -> i32 {
     match command {
         "import" => return import(args, &store),
         "export" => return export(args, &store),
+        "exclude" => return exclude(args, &store),
+        "agent" => return agent(args, &store),
         _ => {}
     }
-    let mut backend = make_backend();
+    let mut backend = make_backend(store.clone());
     let caps = backend.capabilities();
     if command == "status" {
         return status(&store, backend.as_ref(), &caps);
@@ -162,6 +170,84 @@ fn apply(
     } else {
         veneer_core::apply_preset(backend, store, &preset, &opts)
     }
+}
+
+/// `veneer agent [--shutdown]`.
+#[cfg(windows)]
+fn agent(args: &[String], store: &Store) -> i32 {
+    if args.iter().any(|a| a == "--shutdown") {
+        return veneer_win::agent::shutdown();
+    }
+    crate::logging::init(store);
+    let settings = store.load_settings().unwrap_or_default();
+    let lang = settings
+        .language
+        .as_deref()
+        .and_then(Lang::from_code)
+        .unwrap_or_else(Lang::detect);
+    let tr = |key: &str| t(lang, key).into_owned();
+    let Ok(exe) = std::env::current_exe() else {
+        eprintln!("error: cannot find this program's own path");
+        return 2;
+    };
+    veneer_win::agent::run(veneer_win::agent::AgentOptions {
+        store: store.clone(),
+        exe,
+        strings: veneer_win::agent::AgentStrings {
+            tooltip: tr("agent.tooltip"),
+            open: tr("agent.open"),
+            pause: tr("agent.pause"),
+            quit: tr("agent.quit"),
+        },
+    })
+}
+
+#[cfg(not(windows))]
+fn agent(_args: &[String], _store: &Store) -> i32 {
+    eprintln!("The agent only runs on Windows.");
+    2
+}
+
+/// `veneer exclude list|add <exe>|remove <exe>`.
+fn exclude(args: &[String], store: &Store) -> i32 {
+    let usage = "usage: veneer exclude list | add <exe> | remove <exe>";
+    let mut settings = store.load_settings().unwrap_or_default();
+    let name = args.get(2).map(|a| veneer_core::window_style::exe_key(a));
+    match (args.get(1).map(String::as_str), name) {
+        (Some("list"), None) => {
+            for e in &settings.window_exclude {
+                println!("{e}");
+            }
+            return 0;
+        }
+        (Some("add"), Some(n)) if !n.is_empty() => {
+            if !settings.window_exclude.contains(&n) {
+                settings.window_exclude.push(n.clone());
+            }
+            println!("[ok] {n} is left alone");
+        }
+        (Some("remove"), Some(n)) if !n.is_empty() => {
+            settings.window_exclude.retain(|e| *e != n);
+            println!("[ok] {n} is styled again");
+        }
+        _ => {
+            eprintln!("{usage}");
+            return 2;
+        }
+    }
+    if let Err(e) = store.save_settings(&settings) {
+        eprintln!("error: {e}");
+        return 2;
+    }
+    // A running agent reads the list from its own file: update it in place.
+    if let Some(mut cfg) = store.load_window_style() {
+        cfg.exclude = settings.window_exclude.clone();
+        if store.save_window_style(&cfg).is_ok() {
+            #[cfg(windows)]
+            veneer_win::agent::post_reload();
+        }
+    }
+    0
 }
 
 /// `veneer import <file>`: no backend needed, only the theme folder.
@@ -245,6 +331,7 @@ pub fn options(settings: &Settings) -> ApplyOptions {
     ApplyOptions {
         locked: settings.locked.clone(),
         replace_slideshow: settings.replace_slideshow,
+        window_exclude: settings.window_exclude.clone(),
     }
 }
 

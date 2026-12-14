@@ -5,8 +5,8 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use veneer_core::{
-    BarAlign, BarEdge, CursorSpec, CursorStyle, LockCategory, Preset, Rgb, SearchMode, SettingKey,
-    SystemLook,
+    Backdrop, BarAlign, BarEdge, BorderStyle, CaptionStyle, CornerStyle, CursorSpec, CursorStyle,
+    LockCategory, Preset, Rgb, SearchMode, SettingKey, SystemLook,
 };
 
 use std::sync::Arc;
@@ -26,6 +26,66 @@ const SWATCHES: [u32; 10] = [
 const CURSOR_COLORS: [u32; 8] = [
     0x000000, 0xFFFFFF, 0x2E3440, 0x333333, 0x3A3F3B, 0x0B0B14, 0xF2F0EA, 0xFF2D55,
 ];
+
+/// Colours offered for window borders and title bars, besides the preset's accent.
+const WINDOW_COLORS: [u32; 8] = [
+    0x000080, 0x2E3440, 0x1E1E1E, 0x000000, 0xFFFFFF, 0xF2F0EA, 0xFF2D55, 0x0A84FF,
+];
+
+/// `colors` (as `0xRRGGBB`) followed by the preset's accent.
+fn palette(colors: &[u32], accent: Rgb) -> Vec<Rgb> {
+    colors
+        .iter()
+        .map(|hex| Rgb((hex >> 16) as u8, (hex >> 8) as u8, *hex as u8))
+        .chain([accent])
+        .collect()
+}
+
+/// The choices of a window border or title bar row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WindowColorChoice {
+    Default,
+    None,
+    Accent,
+    Custom,
+}
+
+fn border_choice(b: BorderStyle) -> WindowColorChoice {
+    match b {
+        BorderStyle::Default => WindowColorChoice::Default,
+        BorderStyle::None => WindowColorChoice::None,
+        BorderStyle::Accent => WindowColorChoice::Accent,
+        BorderStyle::Color(_) => WindowColorChoice::Custom,
+    }
+}
+
+fn caption_choice(c: CaptionStyle) -> WindowColorChoice {
+    match c {
+        CaptionStyle::Default => WindowColorChoice::Default,
+        CaptionStyle::Accent => WindowColorChoice::Accent,
+        CaptionStyle::Color(_) => WindowColorChoice::Custom,
+    }
+}
+
+/// "Custom" keeps the colour already picked, or starts from the accent.
+fn set_border_choice(p: &mut Preset, choice: WindowColorChoice) {
+    p.windows.border = match (choice, p.windows.border) {
+        (WindowColorChoice::Default, _) => BorderStyle::Default,
+        (WindowColorChoice::None, _) => BorderStyle::None,
+        (WindowColorChoice::Accent, _) => BorderStyle::Accent,
+        (WindowColorChoice::Custom, BorderStyle::Color(c)) => BorderStyle::Color(c),
+        (WindowColorChoice::Custom, _) => BorderStyle::Color(p.look.accent),
+    };
+}
+
+fn set_caption_choice(p: &mut Preset, choice: WindowColorChoice) {
+    p.windows.caption = match (choice, p.windows.caption) {
+        (WindowColorChoice::Default | WindowColorChoice::None, _) => CaptionStyle::Default,
+        (WindowColorChoice::Accent, _) => CaptionStyle::Accent,
+        (WindowColorChoice::Custom, CaptionStyle::Color(c)) => CaptionStyle::Color(c),
+        (WindowColorChoice::Custom, _) => CaptionStyle::Color(p.look.accent),
+    };
+}
 
 /// The choices of the cursor style row.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -418,7 +478,98 @@ impl VeneerApp {
             .child(line(BarEdge::Right, "edge-right", cx))
     }
 
-    fn tab_look(&self, p: &Preset, cx: &mut Context<Self>) -> Vec<Div> {
+    /// Other apps' windows: corners, border, title bar and backdrop, applied by the tray agent.
+    fn windows_card(&self, p: &Preset, accent: Hsla, cx: &mut Context<Self>) -> Div {
+        use WindowColorChoice as C;
+        let w = p.windows;
+        let corners = self.choice_row(
+            "win-corners",
+            &self.tr("choice.win_corners"),
+            w.corners,
+            &[
+                (CornerStyle::Default, "opt.win_default"),
+                (CornerStyle::Square, "opt.win_square"),
+                (CornerStyle::Small, "opt.win_small"),
+                (CornerStyle::Round, "opt.win_round"),
+            ],
+            cx,
+            |p, v| p.windows.corners = v,
+        );
+        let border = self.choice_row(
+            "win-border",
+            &self.tr("choice.win_border"),
+            border_choice(w.border),
+            &[
+                (C::Default, "opt.win_default"),
+                (C::None, "opt.win_none"),
+                (C::Accent, "opt.win_accent"),
+                (C::Custom, "opt.win_custom"),
+            ],
+            cx,
+            set_border_choice,
+        );
+        let caption = self.choice_row(
+            "win-caption",
+            &self.tr("choice.win_caption"),
+            caption_choice(w.caption),
+            &[
+                (C::Default, "opt.win_default"),
+                (C::Accent, "opt.win_accent"),
+                (C::Custom, "opt.win_custom"),
+            ],
+            cx,
+            set_caption_choice,
+        );
+        let backdrop = self.choice_row(
+            "win-backdrop",
+            &self.tr("choice.win_backdrop"),
+            w.backdrop,
+            &[
+                (Backdrop::Default, "opt.win_default"),
+                (Backdrop::None, "opt.win_none"),
+                (Backdrop::Mica, "opt.win_mica"),
+                (Backdrop::Acrylic, "opt.win_acrylic"),
+                (Backdrop::Tabbed, "opt.win_tabbed"),
+            ],
+            cx,
+            |p, v| p.windows.backdrop = v,
+        );
+        let mut card = card(&self.tr("card.windows")).child(corners).child(border);
+        if let BorderStyle::Color(c) = w.border {
+            card = card.child(self.color_row(
+                "win-border-color",
+                &self.tr("win.color_border"),
+                palette(&WINDOW_COLORS, p.look.accent),
+                c,
+                cx,
+                |p, c| p.windows.border = BorderStyle::Color(c),
+            ));
+        }
+        card = card.child(caption);
+        if let CaptionStyle::Color(c) = w.caption {
+            card = card.child(self.color_row(
+                "win-caption-color",
+                &self.tr("win.color_caption"),
+                palette(&WINDOW_COLORS, p.look.accent),
+                c,
+                cx,
+                |p, c| p.windows.caption = CaptionStyle::Color(c),
+            ));
+        }
+        card.child(backdrop)
+            .child(hairline())
+            .child(self.switch_row(
+                "win-dark-title",
+                &self.tr("sw.win_dark_title"),
+                w.dark_title,
+                accent,
+                cx,
+                |p, v| p.windows.dark_title = v,
+            ))
+            .child(div().pt(px(8.)).child(self.note("win.note")))
+    }
+
+    fn tab_look(&self, p: &Preset, accent: Hsla, cx: &mut Context<Self>) -> Vec<Div> {
         vec![
             self.render_accent_card(p, cx),
             card(&self.tr("card.shape"))
@@ -429,6 +580,7 @@ impl VeneerApp {
                 .child(self.slider_row(Knob::Opacity, p))
                 .child(self.slider_row(Knob::Glow, p)),
             self.note("ui.note_engine"),
+            self.windows_card(p, accent, cx),
         ]
     }
 
@@ -659,21 +811,16 @@ impl VeneerApp {
         ]
     }
 
-    /// One row of colour dots for a cursor colour; `set` stores the picked colour.
-    fn cursor_color_row(
+    /// One row of colour dots, `colors` plus the preset's accent; `set` stores the picked colour.
+    fn color_row(
         &self,
         id: &'static str,
         label: &str,
+        palette: Vec<Rgb>,
         current: Rgb,
-        accent: Rgb,
         cx: &mut Context<Self>,
-        set: fn(&mut CursorSpec, Rgb),
+        set: fn(&mut Preset, Rgb),
     ) -> Div {
-        let mut palette: Vec<Rgb> = CURSOR_COLORS
-            .iter()
-            .map(|hex| Rgb((hex >> 16) as u8, (hex >> 8) as u8, *hex as u8))
-            .collect();
-        palette.push(accent);
         let dots = palette.into_iter().enumerate().map(|(ix, c)| {
             let on = c == current;
             div()
@@ -691,9 +838,9 @@ impl VeneerApp {
                     gpui_kit::transparent_black()
                 })
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.edit_preset(true, cx, |p| set(&mut p.look.cursor, c))
-                }))
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.edit_preset(true, cx, |p| set(p, c))),
+                )
                 .child(
                     div()
                         .size(px(18.))
@@ -758,26 +905,26 @@ impl VeneerApp {
                 ..
             } => {
                 card = card
-                    .child(self.cursor_color_row(
+                    .child(self.color_row(
                         "cursor-fill",
                         &self.tr("cursor.fill"),
+                        palette(&CURSOR_COLORS, *accent),
                         *fill,
-                        *accent,
                         cx,
-                        |s, c| {
-                            if let CursorSpec::Generated { fill, .. } = s {
+                        |p, c| {
+                            if let CursorSpec::Generated { fill, .. } = &mut p.look.cursor {
                                 *fill = c;
                             }
                         },
                     ))
-                    .child(self.cursor_color_row(
+                    .child(self.color_row(
                         "cursor-outline",
                         &self.tr("cursor.outline"),
+                        palette(&CURSOR_COLORS, *accent),
                         *outline,
-                        *accent,
                         cx,
-                        |s, c| {
-                            if let CursorSpec::Generated { outline, .. } = s {
+                        |p, c| {
+                            if let CursorSpec::Generated { outline, .. } = &mut p.look.cursor {
                                 *outline = c;
                             }
                         },
@@ -812,6 +959,7 @@ impl VeneerApp {
             (LockCategory::Taskbar, "keep-taskbar", "lock.taskbar"),
             (LockCategory::Effects, "keep-effects", "lock.effects"),
             (LockCategory::Cursors, "keep-cursors", "lock.cursors"),
+            (LockCategory::Windows, "keep-windows", "lock.windows"),
         ]
         .into_iter()
         .enumerate()
@@ -915,7 +1063,7 @@ impl VeneerApp {
             Vec::new()
         };
         let body = match self.tab {
-            Tab::Look => self.tab_look(&p, cx),
+            Tab::Look => self.tab_look(&p, accent, cx),
             Tab::Taskbar => self.tab_taskbar(&p, accent, cx),
             Tab::System => self.tab_system(&p, accent, &cursor_images, cx),
         };

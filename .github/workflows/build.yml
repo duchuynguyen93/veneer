@@ -46,6 +46,10 @@ jobs:
       - run: cargo test -p veneer-win
         env:
           VENEER_SYSTEM_TESTS: "1"
+      # The agent against real windows (starts `veneer agent` as a child process).
+      - run: cargo test -p veneer-app --test agent -- --nocapture
+        env:
+          VENEER_SYSTEM_TESTS: "1"
 
   # Windows 11 client (ARM), the closest thing to a real PC the runners offer. No window
   # is shown there, so the app is not built; the probe and the system tests run.

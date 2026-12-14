@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use veneer_core::{
     ApplyItemKind, ApplyReport, Backend, BackendError, Capabilities, Captured, MonitorInfo,
-    Outcome, Reason, SettingKey, SettingValue, SystemLook, WallpaperKind, WallpaperOriginal,
-    WallpaperPlan, build_report, look_values,
+    Outcome, Reason, SettingKey, SettingValue, Store, SystemLook, WallpaperKind, WallpaperOriginal,
+    WallpaperPlan, WindowStyleConfig, build_report, look_values,
 };
 
 use crate::reg::{self, ACCESS_DENIED, Loc, describe};
@@ -21,6 +21,9 @@ pub struct WinBackend {
     desktop: Result<Desktop, String>,
     _com: ComGuard,
     caps: Option<Capabilities>,
+    /// Where the window-style config for the agent is written; without it window styling is
+    /// reported as skipped.
+    store: Option<Store>,
 }
 
 impl WinBackend {
@@ -33,6 +36,15 @@ impl WinBackend {
             desktop,
             _com: com,
             caps: None,
+            store: None,
+        }
+    }
+
+    /// Like [`WinBackend::new`], with the folder the agent's config goes to.
+    pub fn with_store(store: Store) -> Self {
+        WinBackend {
+            store: Some(store),
+            ..Self::new()
         }
     }
 
@@ -332,6 +344,25 @@ impl Backend for WinBackend {
 
     fn restart_explorer(&mut self) -> Result<(), BackendError> {
         shell::restart_explorer().map_err(BackendError::Explorer)
+    }
+
+    fn set_window_style(&mut self, cfg: Option<&WindowStyleConfig>) -> Outcome {
+        let Some(store) = &self.store else {
+            return Outcome::Skipped(Reason::error("no data folder"));
+        };
+        let off = WindowStyleConfig::default();
+        let cfg = cfg.unwrap_or(&off);
+        if let Err(e) = store.save_window_style(cfg) {
+            return Outcome::Failed(Reason::error(e.to_string()));
+        }
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => return Outcome::Failed(Reason::error(e.to_string())),
+        };
+        match crate::agent::set_wanted(&exe, cfg.enabled) {
+            Ok(()) => Outcome::Ok,
+            Err(e) => Outcome::Failed(Reason::error(e)),
+        }
     }
 
     fn notify_changed(&mut self) {
