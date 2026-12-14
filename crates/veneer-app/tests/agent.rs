@@ -4,6 +4,7 @@
 #![cfg(windows)]
 
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use veneer_core::window_style::{DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE};
@@ -11,6 +12,9 @@ use veneer_core::{Backdrop, CornerStyle, Store, WindowStyle, WindowStyleConfig};
 use veneer_win::agent::find_agent;
 use veneer_win::host_window::HostWindow;
 use veneer_win::window_style::get_attribute;
+
+/// One agent per user session, so the tests take turns.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 const EXE: &str = env!("CARGO_BIN_EXE_veneer");
 
@@ -60,6 +64,7 @@ fn agent_styles_windows_and_gives_them_back_on_shutdown() {
         eprintln!("skipped: set VENEER_SYSTEM_TESTS=1 to run");
         return;
     }
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::new(tmp.path());
     store
@@ -145,6 +150,7 @@ fn agent_exits_by_itself_when_styling_is_off() {
         eprintln!("skipped: set VENEER_SYSTEM_TESTS=1 to run");
         return;
     }
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     // No config at all: nothing to do, so the agent leaves at once.
     let mut agent = Guard(

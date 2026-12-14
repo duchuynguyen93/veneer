@@ -471,6 +471,7 @@ pub fn run(opts: AgentOptions) -> i32 {
     // SAFETY: reads the last error right after the call above.
     if mutex.is_ok() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         // Another agent runs (or is starting): tell it to re-read the config, and leave.
+        log::info!("agent: one is already running, asking it to reload");
         let start = Instant::now();
         while !post_reload() && start.elapsed() < Duration::from_secs(2) {
             std::thread::sleep(Duration::from_millis(50));
