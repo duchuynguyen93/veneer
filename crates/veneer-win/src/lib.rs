@@ -10,6 +10,7 @@ pub mod diag;
 pub mod reg;
 #[cfg(windows)]
 pub mod shell;
+pub mod single_instance;
 #[cfg(windows)]
 pub mod wallpaper;
 

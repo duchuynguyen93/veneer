@@ -21,9 +21,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     ANIMATIONINFO, FindWindowW, GetWindowThreadProcessId, HWND_BROADCAST, PostMessageW,
     SMTO_ABORTIFHUNG, SPI_GETANIMATION, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST,
-    SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
-    SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SendMessageTimeoutW, WM_SETTINGCHANGE, WM_USER,
+    SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION, SPI_SETCURSORS, SPIF_SENDCHANGE,
+    SPIF_UPDATEINIFILE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW, WM_SETTINGCHANGE, WM_USER,
 };
 use windows::core::{BOOL, Error, HSTRING, PCWSTR, PWSTR, w};
 
@@ -56,6 +56,19 @@ fn spi_set(
             action,
             ui_param,
             Some(data),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+    }
+}
+
+/// `SPI_SETCURSORS`: reloads the cursors from the registry and tells running programs.
+pub fn reload_cursors() -> Result<(), Error> {
+    // SAFETY: SPI_SETCURSORS takes no data.
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+            SPI_SETCURSORS,
+            0,
+            None,
             SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
         )
     }

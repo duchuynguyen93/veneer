@@ -2,23 +2,28 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::*;
-use veneer_core::packs::{self, PackMeta};
+use veneer_core::packs::{self, PackError, PackMeta, PackWarning};
 use veneer_core::{
     ApplyItem, ApplyItemKind, ApplyOptions, ApplyReport, Backend, BackendWorker, BarEdge, BarSpec,
-    Capabilities, CoreError, LockCategory, MockBackend, Outcome, Preset, PresetOverride, Reason,
-    Settings, Store, presets,
+    Capabilities, CoreError, CursorSpec, LockCategory, MockBackend, Outcome, Preset,
+    PresetOverride, Reason, Settings, Store, presets,
 };
 
 use crate::i18n::{Lang, t, tf};
+use crate::pack_text;
 use crate::theme;
 
 pub const PREVIEW_SIZE: (u32, u32) = (960, 540);
+
+/// Cursor previews are drawn at twice their on-screen size so they stay sharp on HiDPI.
+const CURSOR_PREVIEW_PX: u32 = 96;
 
 pub type SharedBackend = Arc<BackendWorker>;
 
@@ -34,6 +39,10 @@ pub fn open_store() -> Store {
 /// A `.veneer` file given on the command line (`veneer theme.veneer`, also what a double click
 /// in Explorer runs); the window asks about it once it is open.
 pub static LAUNCH_PACK: OnceLock<PathBuf> = OnceLock::new();
+
+/// What later launches of the app send to this instance (see `veneer_win::single_instance`):
+/// a `.veneer` path, or empty text for "just bring the window forward". Taken by the window.
+pub static HANDOFF: Mutex<Option<Receiver<String>>> = Mutex::new(None);
 
 /// Built-in presets, then the imported themes.
 pub fn all_presets(store: &Store) -> Vec<Preset> {
@@ -176,6 +185,14 @@ impl Report {
     }
 }
 
+/// A plain message box: title, lines of text, an OK button.
+pub struct Message {
+    pub title: String,
+    pub lines: Vec<String>,
+    /// A problem (red warning icon) rather than a note.
+    pub error: bool,
+}
+
 /// A pack that was read and checked; the user is asked whether to import it.
 pub struct PendingImport {
     pub path: PathBuf,
@@ -188,6 +205,10 @@ pub struct VeneerApp {
     pub presets: Vec<Preset>,
     pub builtin_len: usize,
     pub pending_import: Option<PendingImport>,
+    /// Shown as a dialog while `Some` (import/export problems and notes).
+    pub message: Option<Message>,
+    /// The five preview cursors of a generated set, by look (see `cursor_images`).
+    cursor_previews: HashMap<String, Vec<Arc<Image>>>,
     /// Index of the imported theme the delete dialog asks about.
     pub confirm_delete: Option<usize>,
     /// The author field of the export dialog; the dialog is open while this is `Some`.
@@ -262,6 +283,8 @@ impl VeneerApp {
             presets,
             builtin_len,
             pending_import: None,
+            message: None,
+            cursor_previews: HashMap::new(),
             confirm_delete: None,
             export_author: None,
             settings,
@@ -304,8 +327,35 @@ impl VeneerApp {
         if let Some(path) = LAUNCH_PACK.get() {
             this.begin_import(path.clone(), cx);
         }
+        this.watch_handoff(cx);
         this.run_demo_script(window, cx);
         this
+    }
+
+    /// The preview images (Arrow, Hand, I-beam, Wait, Move) of a generated cursor set, drawn by
+    /// the same code that writes the `.cur` files; empty for `Keep` and `WindowsDefault`.
+    pub fn cursor_images(&mut self, spec: &CursorSpec) -> Vec<Arc<Image>> {
+        use veneer_core::cursor::{CursorLook, CursorRole, frame_rgba};
+        let Some(look) = CursorLook::from_spec(spec) else {
+            return Vec::new();
+        };
+        self.cursor_previews
+            .entry(look.hash8())
+            .or_insert_with(|| {
+                CursorRole::PREVIEW
+                    .iter()
+                    .filter_map(|&role| {
+                        let px = frame_rgba(role, &look, CURSOR_PREVIEW_PX, 0);
+                        let img =
+                            image::RgbaImage::from_raw(CURSOR_PREVIEW_PX, CURSOR_PREVIEW_PX, px)?;
+                        let mut png = Vec::new();
+                        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                            .ok()?;
+                        Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
+                    })
+                    .collect()
+            })
+            .clone()
     }
 
     pub fn tr(&self, key: &str) -> String {
@@ -537,24 +587,86 @@ impl VeneerApp {
 
     // ---- theme packs (.veneer) ------------------------------------------------------------
 
-    /// A failure shown in the report sheet.
-    fn show_pack_error(
+    /// A pack problem, in the user's language, in a plain message box.
+    fn show_pack_error(&mut self, title_key: &str, e: &PackError, cx: &mut Context<Self>) {
+        log::warn!("{title_key}: {e}");
+        let text = pack_text::error_text(self.lang, e);
+        self.show_message(self.tr(title_key), vec![text], true, cx);
+    }
+
+    pub fn show_message(
         &mut self,
-        title_key: &'static str,
-        message: String,
+        title: String,
+        lines: Vec<String>,
+        error: bool,
         cx: &mut Context<Self>,
     ) {
-        self.report = Some(Report {
-            title_key,
-            title_name: None,
-            items: vec![ApplyItem {
-                item: ApplyItemKind::Operation,
-                outcome: Outcome::Failed(Reason::error(message)),
-            }],
-            needs_restart: false,
+        self.message = Some(Message {
+            title,
+            lines,
+            error,
         });
-        self.report_epoch += 1;
         cx.notify();
+    }
+
+    pub fn close_message(&mut self, cx: &mut Context<Self>) {
+        self.message = None;
+        cx.notify();
+    }
+
+    /// Notes about a finished import or export (files left out, a renamed theme), in a message
+    /// box; `false` when there was nothing to say.
+    fn show_pack_notes(&mut self, warnings: &[PackWarning], cx: &mut Context<Self>) -> bool {
+        for w in warnings {
+            log::info!("pack: {w}");
+        }
+        if warnings.is_empty() {
+            return false;
+        }
+        let lines = warnings
+            .iter()
+            .map(|w| pack_text::warning_text(self.lang, w))
+            .collect();
+        self.show_message(self.tr("ui.pack.notes_title"), lines, false, cx);
+        true
+    }
+
+    /// Bring the window forward and, if the second launch carried a `.veneer` file, ask about it.
+    fn handle_handoff(&mut self, arg: &str, cx: &mut Context<Self>) {
+        cx.activate(true);
+        if arg.to_ascii_lowercase().ends_with(".veneer") {
+            self.begin_import(PathBuf::from(arg), cx);
+        }
+    }
+
+    /// Polls the channel a later launch of the app writes to.
+    fn watch_handoff(&mut self, cx: &mut Context<Self>) {
+        let Some(rx) = HANDOFF.lock().ok().and_then(|mut g| g.take()) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(300))
+                    .await;
+                let mut args = Vec::new();
+                while let Ok(a) = rx.try_recv() {
+                    args.push(a);
+                }
+                if args.is_empty() {
+                    continue;
+                }
+                let alive = this.update(cx, |this, cx| {
+                    for a in &args {
+                        this.handle_handoff(a, cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Re-reads the imported themes. The selection follows the theme by id.
@@ -595,7 +707,7 @@ impl VeneerApp {
             let p = path.clone();
             let summary = cx
                 .background_executor()
-                .spawn(async move { packs::inspect_pack(&p).map_err(|e| e.to_string()) })
+                .spawn(async move { packs::inspect_pack(&p) })
                 .await;
             let _ = this.update(cx, |this, cx| match summary {
                 Ok(s) => {
@@ -606,7 +718,7 @@ impl VeneerApp {
                     });
                     cx.notify();
                 }
-                Err(e) => this.show_pack_error("ui.report.import_failed", e, cx),
+                Err(e) => this.show_pack_error("ui.report.import_failed", &e, cx),
             });
         })
         .detach();
@@ -629,22 +741,21 @@ impl VeneerApp {
         cx.spawn_in(window, async move |this, cx| {
             let done = cx
                 .background_executor()
-                .spawn(async move { packs::import_pack(&store, &path).map_err(|e| e.to_string()) })
+                .spawn(async move { packs::import_pack(&store, &path) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match done {
                 Ok(done) => {
-                    for w in &done.warnings {
-                        log::info!("import {}: {w}", done.id);
-                    }
                     this.reload_imported(Some(&done.id));
                     this.generate_previews(cx);
                     let ix = this.selected;
                     this.select(ix, window, cx);
                     // Child 1 of the strip is the imported group.
                     this.strip_scroll.scroll_to_item(1);
-                    this.show_toast("ui.pack.imported_toast", cx);
+                    if !this.show_pack_notes(&done.warnings, cx) {
+                        this.show_toast("ui.pack.imported_toast", cx);
+                    }
                 }
-                Err(e) => this.show_pack_error("ui.report.import_failed", e, cx),
+                Err(e) => this.show_pack_error("ui.report.import_failed", &e, cx),
             });
         })
         .detach();
@@ -681,7 +792,7 @@ impl VeneerApp {
                 let ix = self.selected;
                 self.select(ix, window, cx);
             }
-            Err(e) => self.show_pack_error("ui.report.import_failed", e.to_string(), cx),
+            Err(e) => self.show_pack_error("ui.report.import_failed", &e, cx),
         }
     }
 
@@ -724,19 +835,15 @@ impl VeneerApp {
             };
             let done = cx
                 .background_executor()
-                .spawn(async move {
-                    packs::export_pack(&preset, &PackMeta::new(author), &path)
-                        .map_err(|e| e.to_string())
-                })
+                .spawn(async move { packs::export_pack(&preset, &PackMeta::new(author), &path) })
                 .await;
             let _ = this.update(cx, |this, cx| match done {
                 Ok(warnings) => {
-                    for w in &warnings {
-                        log::info!("export: {w}");
+                    if !this.show_pack_notes(&warnings, cx) {
+                        this.show_toast("ui.pack.exported_toast", cx);
                     }
-                    this.show_toast("ui.pack.exported_toast", cx);
                 }
-                Err(e) => this.show_pack_error("ui.report.export_failed", e, cx),
+                Err(e) => this.show_pack_error("ui.report.export_failed", &e, cx),
             });
         })
         .detach();
@@ -1059,6 +1166,7 @@ impl VeneerApp {
                         }
                         "lock" => {
                             let cat = match arg {
+                                "cursors" => LockCategory::Cursors,
                                 "wallpaper" => LockCategory::Wallpaper,
                                 "colors" => LockCategory::Colors,
                                 "taskbar" => LockCategory::Taskbar,
@@ -1067,6 +1175,21 @@ impl VeneerApp {
                             this.toggle_lock(cat, true, cx);
                         }
                         "import" => this.run_import(PathBuf::from(arg), window, cx),
+                        "cursor" => {
+                            let style = match arg {
+                                "classic" => Some(veneer_core::CursorStyle::Classic),
+                                "rounded" => Some(veneer_core::CursorStyle::Rounded),
+                                "pixel" => Some(veneer_core::CursorStyle::Pixel),
+                                _ => None,
+                            };
+                            this.edit_preset(true, cx, |p| {
+                                p.look.cursor = match (style, arg) {
+                                    (Some(style), _) => crate::ui::cursor_spec_for(&p.look, style),
+                                    (None, "windows") => CursorSpec::WindowsDefault,
+                                    _ => CursorSpec::Keep,
+                                }
+                            });
+                        }
                         "pack-delete" => this.ask_delete(this.selected, cx),
                         "pack-export" => this.open_export(window, cx),
                         "diag" => this.copy_diagnostics(cx),

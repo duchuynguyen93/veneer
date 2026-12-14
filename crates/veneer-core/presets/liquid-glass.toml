@@ -16,6 +16,13 @@ search = "icon"
 show_task_view = true
 show_widgets = false
 
+[look.cursor]
+kind = "generated"
+style = "rounded"
+fill = "#FFFFFF"
+outline = "#7FD3FF"
+accent = "#7FD3FF"
+
 [look.wallpaper]
 kind = "mesh"
 colors = ["#0B132B", "#1C7C8C", "#7FD3FF", "#6D28D9"]

@@ -149,3 +149,98 @@ fn preset_bars_in_range() {
     assert_eq!(by("neon-tokyo").edge, BarEdge::Top);
     assert_eq!(by("zen"), veneer_core::BarSpec::default());
 }
+
+#[test]
+fn builtin_cursors_follow_the_design() {
+    use veneer_core::{CursorSpec, CursorStyle};
+    let want = [
+        (
+            "orchard",
+            CursorStyle::Rounded,
+            Rgb(0, 0, 0),
+            Rgb(255, 255, 255),
+        ),
+        (
+            "overclock",
+            CursorStyle::Classic,
+            Rgb(0, 0, 0),
+            Rgb(0xFF, 0x2D, 0x55),
+        ),
+        (
+            "liquid-glass",
+            CursorStyle::Rounded,
+            Rgb(255, 255, 255),
+            Rgb(0x7F, 0xD3, 0xFF),
+        ),
+        (
+            "zen",
+            CursorStyle::Rounded,
+            Rgb(0x3A, 0x3F, 0x3B),
+            Rgb(255, 255, 255),
+        ),
+        (
+            "retro-95",
+            CursorStyle::Pixel,
+            Rgb(255, 255, 255),
+            Rgb(0, 0, 0),
+        ),
+        (
+            "neon-tokyo",
+            CursorStyle::Classic,
+            Rgb(0x0B, 0x0B, 0x14),
+            Rgb(0xFF, 0x00, 0xA0),
+        ),
+        (
+            "paper",
+            CursorStyle::Classic,
+            Rgb(0x33, 0x33, 0x33),
+            Rgb(255, 255, 255),
+        ),
+        (
+            "nordic",
+            CursorStyle::Rounded,
+            Rgb(0x2E, 0x34, 0x40),
+            Rgb(0x88, 0xC0, 0xD0),
+        ),
+    ];
+    let presets = builtin();
+    for (id, style, fill, outline) in want {
+        let p = presets.iter().find(|p| p.id == id).unwrap();
+        let CursorSpec::Generated {
+            style: s,
+            fill: f,
+            outline: o,
+            accent,
+        } = &p.look.cursor
+        else {
+            panic!("{id} has no generated cursor");
+        };
+        assert_eq!((*s, *f, *o), (style, fill, outline), "{id}");
+        assert_eq!(*accent, p.look.accent, "{id}");
+    }
+}
+
+#[test]
+fn a_look_without_a_cursor_field_keeps_the_cursors() {
+    use veneer_core::{CursorSpec, SystemLook};
+    let mut look = toml::Table::try_from(SystemLook::windows_default()).unwrap();
+    assert!(look.remove("cursor").is_some());
+    let old: SystemLook = look.try_into().unwrap();
+    assert_eq!(old.cursor, CursorSpec::Keep);
+    assert_eq!(
+        SystemLook::windows_default().cursor,
+        CursorSpec::WindowsDefault
+    );
+}
+
+#[test]
+fn a_cursor_edit_is_stored_as_an_override() {
+    use veneer_core::{CursorSpec, PresetOverride};
+    let base = builtin().remove(0);
+    assert!(PresetOverride::diff(&base, &base).is_empty());
+    let mut edited = base.clone();
+    edited.look.cursor = CursorSpec::WindowsDefault;
+    let ov = PresetOverride::diff(&base, &edited);
+    assert_eq!(ov.cursor, Some(CursorSpec::WindowsDefault));
+    assert_eq!(ov.resolve(&base), edited);
+}

@@ -9,7 +9,9 @@ use veneer_core::packs::{
     inspect_pack, list_imported,
 };
 use veneer_core::presets::builtin;
-use veneer_core::{Preset, PresetOverride, Rgb, Settings, Store, WallpaperSpec};
+use veneer_core::{
+    CursorSpec, CursorStyle, Preset, PresetOverride, Rgb, Settings, Store, WallpaperSpec,
+};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -130,6 +132,46 @@ fn round_trip_gives_an_equal_preset() {
     assert_eq!(done.meta, meta);
     assert!(done.warnings.is_empty());
     assert_eq!(list_imported(&env.store), vec![original]);
+}
+
+#[test]
+fn a_generated_cursor_travels_inside_the_pack() {
+    let env = env();
+    let mut original = with_id("pixel-pack");
+    original.look.cursor = CursorSpec::Generated {
+        style: CursorStyle::Pixel,
+        fill: Rgb(1, 2, 3),
+        outline: Rgb(250, 251, 252),
+        accent: Rgb(9, 8, 7),
+    };
+    let out = env.root.join("c.veneer");
+    export_pack(&original, &PackMeta::new("Ada"), &out).unwrap();
+    // The cursor is in the file as text, not lost on the way.
+    let mut zip = zip::ZipArchive::new(fs::File::open(&out).unwrap()).unwrap();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("theme.toml").unwrap(), &mut text).unwrap();
+    assert!(text.contains("pixel") && text.contains("#FAFBFC"), "{text}");
+
+    import_pack(&env.store, &out).unwrap();
+    let back = list_imported(&env.store).pop().unwrap();
+    assert_eq!(back.look.cursor, original.look.cursor);
+    assert_eq!(back, original);
+}
+
+#[test]
+fn a_pack_without_a_cursor_field_imports_as_keep() {
+    let env = env();
+    let text = theme_toml(&with_id("old-pack"), 1, |t| {
+        let look = t.get_mut("look").unwrap().as_table_mut().unwrap();
+        assert!(
+            look.remove("cursor").is_some(),
+            "the preset has a cursor to remove"
+        );
+    });
+    let p = write_pack(&env, "old.veneer", &[("theme.toml", text.as_bytes())]);
+    import_pack(&env.store, &p).unwrap();
+    let back = list_imported(&env.store).pop().unwrap();
+    assert_eq!(back.look.cursor, CursorSpec::Keep);
 }
 
 #[test]

@@ -16,6 +16,13 @@ search = "icon"
 show_task_view = true
 show_widgets = false
 
+[look.cursor]
+kind = "generated"
+style = "pixel"
+fill = "#FFFFFF"
+outline = "#000000"
+accent = "#000080"
+
 [look.wallpaper]
 kind = "solid"
 color = "#008080"

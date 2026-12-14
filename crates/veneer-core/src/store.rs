@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::model::{BarAlign, BarEdge, Preset, Rgb, SearchMode, TaskbarAlign, ThemeMode};
+use crate::model::{
+    BarAlign, BarEdge, CursorSpec, Preset, Rgb, SearchMode, TaskbarAlign, ThemeMode,
+};
 use crate::snapshot::{LockCategory, SCHEMA_VERSION, Snapshot};
 
 const SNAPSHOT_FILE: &str = "original-snapshot.json";
@@ -107,6 +109,7 @@ overrides! {
         bar_align: BarAlign => shell.bar.align,
         bar_icon_size: f32 => shell.bar.icon_size,
         bar_use_veneer_bar: bool => shell.bar.use_veneer_bar,
+        cursor: CursorSpec => look.cursor,
     }
 }
 
@@ -176,6 +179,11 @@ impl Store {
     /// Where generated wallpapers live.
     pub fn wallpapers_dir(&self) -> PathBuf {
         self.cache.join("wallpapers")
+    }
+
+    /// Where generated cursor files live, one folder per look.
+    pub fn cursors_dir(&self) -> PathBuf {
+        self.cache.join("cursors")
     }
 
     /// Where imported `.veneer` themes live, one folder each.

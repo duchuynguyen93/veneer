@@ -16,6 +16,13 @@ search = "icon"
 show_task_view = true
 show_widgets = false
 
+[look.cursor]
+kind = "generated"
+style = "rounded"
+fill = "#2E3440"
+outline = "#88C0D0"
+accent = "#88C0D0"
+
 [look.wallpaper]
 kind = "aurora"
 base_top = "#2E3440"

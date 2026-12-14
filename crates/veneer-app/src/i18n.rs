@@ -132,6 +132,7 @@ mod tests {
             veneer_core::Reason::PROTECTED,
             veneer_core::Reason::SNAPSHOT_LOST,
             veneer_core::Reason::WALLPAPER_SLIDESHOW,
+            veneer_core::Reason::HIGH_CONTRAST,
         ] {
             assert!(has(Lang::En, key), "{key}");
         }

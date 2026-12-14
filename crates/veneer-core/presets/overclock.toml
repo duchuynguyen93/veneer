@@ -16,6 +16,13 @@ search = "icon"
 show_task_view = true
 show_widgets = false
 
+[look.cursor]
+kind = "generated"
+style = "classic"
+fill = "#000000"
+outline = "#FF2D55"
+accent = "#FF2D55"
+
 [look.wallpaper]
 kind = "stripes"
 bg = "#0A0A0C"
