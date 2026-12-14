@@ -20,6 +20,8 @@ OutputBaseFilename=veneer-{#AppVersion}-windows-x64-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+; Registers the .veneer extension below; Explorer must be told.
+ChangesAssociations=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -33,6 +35,14 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 ; No [UninstallDelete] for %APPDATA%\veneer or %LOCALAPPDATA%\veneer on purpose: the theme
 ; snapshot there is what "Restore original" needs.
+
+; Double-clicking a theme pack runs `veneer.exe "<file>"`, which asks whether to import it.
+; HKA is HKCU here (PrivilegesRequired=lowest), so nothing needs admin and uninstall removes it.
+[Registry]
+Root: HKA; Subkey: "Software\Classes\.veneer"; ValueType: string; ValueName: ""; ValueData: "Veneer.ThemePack"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKA; Subkey: "Software\Classes\Veneer.ThemePack"; ValueType: string; ValueName: ""; ValueData: "Veneer theme"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\Veneer.ThemePack\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\veneer.exe,0"
+Root: HKA; Subkey: "Software\Classes\Veneer.ThemePack\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\veneer.exe"" ""%1"""
 
 [Icons]
 Name: "{autoprograms}\Veneer"; Filename: "{app}\veneer.exe"

@@ -1,11 +1,14 @@
 //! Application state and actions. Rendering lives in `ui/`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::*;
+use veneer_core::packs::{self, PackMeta};
 use veneer_core::{
     ApplyItem, ApplyItemKind, ApplyOptions, ApplyReport, Backend, BackendWorker, BarEdge, BarSpec,
     Capabilities, CoreError, LockCategory, MockBackend, Outcome, Preset, PresetOverride, Reason,
@@ -26,6 +29,17 @@ pub fn open_store() -> Store {
         Some(dir) => Store::new(std::path::PathBuf::from(dir)),
         None => Store::standard(),
     }
+}
+
+/// A `.veneer` file given on the command line (`veneer theme.veneer`, also what a double click
+/// in Explorer runs); the window asks about it once it is open.
+pub static LAUNCH_PACK: OnceLock<PathBuf> = OnceLock::new();
+
+/// Built-in presets, then the imported themes.
+pub fn all_presets(store: &Store) -> Vec<Preset> {
+    let mut all = presets::builtin();
+    all.extend(packs::list_imported(store));
+    all
 }
 
 /// The Windows backend on Windows, the in-memory mock elsewhere or when `VENEER_MOCK=1`.
@@ -162,8 +176,22 @@ impl Report {
     }
 }
 
+/// A pack that was read and checked; the user is asked whether to import it.
+pub struct PendingImport {
+    pub path: PathBuf,
+    pub name: String,
+    pub author: String,
+}
+
 pub struct VeneerApp {
+    /// Built-in presets, then (from `builtin_len`) the imported themes.
     pub presets: Vec<Preset>,
+    pub builtin_len: usize,
+    pub pending_import: Option<PendingImport>,
+    /// Index of the imported theme the delete dialog asks about.
+    pub confirm_delete: Option<usize>,
+    /// The author field of the export dialog; the dialog is open while this is `Some`.
+    pub export_author: Option<Entity<InputState>>,
     pub settings: Settings,
     pub store: Store,
     pub backend: SharedBackend,
@@ -192,6 +220,8 @@ pub struct VeneerApp {
     pub lang: Lang,
     pub tab: Tab,
     pub inspector_scroll: ScrollHandle,
+    /// The horizontal preset strip; scrolled to the imported group after an import.
+    pub strip_scroll: ScrollHandle,
 }
 
 fn failure_report(title_key: &'static str, title_name: Option<String>, e: CoreError) -> Report {
@@ -213,7 +243,8 @@ impl VeneerApp {
             log::warn!("settings unreadable, using defaults: {e}");
             Settings::default()
         });
-        let presets = presets::builtin();
+        let builtin_len = presets::builtin().len();
+        let presets = all_presets(&store);
         let selected = settings
             .selected
             .as_ref()
@@ -229,6 +260,10 @@ impl VeneerApp {
 
         let mut this = VeneerApp {
             presets,
+            builtin_len,
+            pending_import: None,
+            confirm_delete: None,
+            export_author: None,
             settings,
             store,
             backend,
@@ -251,6 +286,7 @@ impl VeneerApp {
             lang,
             tab: Tab::Look,
             inspector_scroll: ScrollHandle::new(),
+            strip_scroll: ScrollHandle::new(),
         };
         let initial = this.effective(selected);
         for knob in ALL_KNOBS {
@@ -265,6 +301,9 @@ impl VeneerApp {
         theme::apply(cx, initial.look.accent);
         this.generate_previews(cx);
         this.load_capabilities(cx);
+        if let Some(path) = LAUNCH_PACK.get() {
+            this.begin_import(path.clone(), cx);
+        }
         this.run_demo_script(window, cx);
         this
     }
@@ -315,6 +354,7 @@ impl VeneerApp {
         let jobs: Vec<(String, veneer_core::WallpaperSpec)> = self
             .presets
             .iter()
+            .filter(|p| !self.previews.contains_key(&p.id))
             .map(|p| (p.id.clone(), p.look.wallpaper.clone()))
             .collect();
         cx.spawn(async move |this, cx| {
@@ -348,6 +388,11 @@ impl VeneerApp {
             });
         })
         .detach();
+    }
+
+    /// Whether preset `ix` is an imported theme (and so can be deleted).
+    pub fn is_imported(&self, ix: usize) -> bool {
+        ix >= self.builtin_len
     }
 
     pub fn select(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -485,6 +530,213 @@ impl VeneerApp {
                     .detach();
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---- theme packs (.veneer) ------------------------------------------------------------
+
+    /// A failure shown in the report sheet.
+    fn show_pack_error(
+        &mut self,
+        title_key: &'static str,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.report = Some(Report {
+            title_key,
+            title_name: None,
+            items: vec![ApplyItem {
+                item: ApplyItemKind::Operation,
+                outcome: Outcome::Failed(Reason::error(message)),
+            }],
+            needs_restart: false,
+        });
+        self.report_epoch += 1;
+        cx.notify();
+    }
+
+    /// Re-reads the imported themes. The selection follows the theme by id.
+    fn reload_imported(&mut self, keep: Option<&str>) {
+        let selected_id = keep
+            .map(str::to_string)
+            .or_else(|| self.presets.get(self.selected).map(|p| p.id.clone()));
+        self.presets.truncate(self.builtin_len);
+        self.presets.extend(packs::list_imported(&self.store));
+        self.selected = selected_id
+            .and_then(|id| self.presets.iter().position(|p| p.id == id))
+            .unwrap_or(0);
+        self.previews
+            .retain(|id, _| self.presets.iter().any(|p| &p.id == id));
+    }
+
+    /// "Import theme…": a file dialog, then the same question as for a double-clicked file.
+    pub fn choose_import_file(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(self.tr("ui.pack.import_confirm").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |this, cx| this.begin_import(path, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Reads and checks the pack off the UI thread, then asks "Import theme X by Y?".
+    pub fn begin_import(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let p = path.clone();
+            let summary = cx
+                .background_executor()
+                .spawn(async move { packs::inspect_pack(&p).map_err(|e| e.to_string()) })
+                .await;
+            let _ = this.update(cx, |this, cx| match summary {
+                Ok(s) => {
+                    this.pending_import = Some(PendingImport {
+                        path,
+                        name: s.name,
+                        author: s.meta.author,
+                    });
+                    cx.notify();
+                }
+                Err(e) => this.show_pack_error("ui.report.import_failed", e, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn cancel_import(&mut self, cx: &mut Context<Self>) {
+        self.pending_import = None;
+        cx.notify();
+    }
+
+    pub fn confirm_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.pending_import.take() {
+            self.run_import(p.path, window, cx);
+        }
+    }
+
+    /// Installs the pack, then selects the new theme.
+    pub fn run_import(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let done = cx
+                .background_executor()
+                .spawn(async move { packs::import_pack(&store, &path).map_err(|e| e.to_string()) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match done {
+                Ok(done) => {
+                    for w in &done.warnings {
+                        log::info!("import {}: {w}", done.id);
+                    }
+                    this.reload_imported(Some(&done.id));
+                    this.generate_previews(cx);
+                    let ix = this.selected;
+                    this.select(ix, window, cx);
+                    // Child 1 of the strip is the imported group.
+                    this.strip_scroll.scroll_to_item(1);
+                    this.show_toast("ui.pack.imported_toast", cx);
+                }
+                Err(e) => this.show_pack_error("ui.report.import_failed", e, cx),
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn ask_delete(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if self.is_imported(ix) && ix < self.presets.len() {
+            self.confirm_delete = Some(ix);
+            cx.notify();
+        }
+    }
+
+    pub fn cancel_delete(&mut self, cx: &mut Context<Self>) {
+        self.confirm_delete = None;
+        cx.notify();
+    }
+
+    pub fn confirm_delete_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.confirm_delete.take() else {
+            return;
+        };
+        let Some(id) = self.presets.get(ix).map(|p| p.id.clone()) else {
+            return;
+        };
+        let was_selected = ix == self.selected;
+        match packs::delete_imported(&self.store, &id) {
+            Ok(()) => {
+                // Settings were rewritten on disk: reload, then keep the old selection unless it
+                // was the deleted theme.
+                self.settings = self.store.load_settings().unwrap_or_default();
+                let keep = (!was_selected).then(|| self.presets[self.selected].id.clone());
+                self.reload_imported(keep.as_deref());
+                let ix = self.selected;
+                self.select(ix, window, cx);
+            }
+            Err(e) => self.show_pack_error("ui.report.import_failed", e.to_string(), cx),
+        }
+    }
+
+    /// "Export theme…": asks for the author name first.
+    pub fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let author = self.settings.author.clone();
+        let hint = self.tr("ui.pack.author");
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(hint)
+                .default_value(author)
+        });
+        input.update(cx, |i, cx| i.focus(window, cx));
+        self.export_author = Some(input);
+        cx.notify();
+    }
+
+    pub fn cancel_export(&mut self, cx: &mut Context<Self>) {
+        self.export_author = None;
+        cx.notify();
+    }
+
+    /// Remembers the author, asks where to save, and writes the pack.
+    pub fn confirm_export(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = self.export_author.take() else {
+            return;
+        };
+        let author = input.read(cx).value().trim().to_string();
+        self.settings.author = author.clone();
+        self.save_settings();
+        let preset = self.effective(self.selected);
+        let dir = dirs::download_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_default();
+        let rx = cx.prompt_for_new_path(&dir, Some(&format!("{}.veneer", preset.id)));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
+            let done = cx
+                .background_executor()
+                .spawn(async move {
+                    packs::export_pack(&preset, &PackMeta::new(author), &path)
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match done {
+                Ok(warnings) => {
+                    for w in &warnings {
+                        log::info!("export: {w}");
+                    }
+                    this.show_toast("ui.pack.exported_toast", cx);
+                }
+                Err(e) => this.show_pack_error("ui.report.export_failed", e, cx),
             });
         })
         .detach();
@@ -814,6 +1066,9 @@ impl VeneerApp {
                             };
                             this.toggle_lock(cat, true, cx);
                         }
+                        "import" => this.run_import(PathBuf::from(arg), window, cx),
+                        "pack-delete" => this.ask_delete(this.selected, cx),
+                        "pack-export" => this.open_export(window, cx),
                         "diag" => this.copy_diagnostics(cx),
                         "restore" => this.restore(cx),
                         "reset" => this.reset_windows(cx),

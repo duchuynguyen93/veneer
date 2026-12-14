@@ -28,6 +28,9 @@ icons!(
     "bug",
     "triangle-alert",
     "external-link",
+    "download",
+    "upload",
+    "trash-2",
 );
 
 pub struct Assets;

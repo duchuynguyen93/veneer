@@ -56,6 +56,75 @@ pub enum WallpaperSpec {
     },
 }
 
+impl WallpaperSpec {
+    /// Gradient stops kept; more add nothing visible.
+    pub const MAX_STOPS: usize = 16;
+    /// Mesh colours kept: the base plus one blob each for the five anchors.
+    pub const MAX_MESH_COLORS: usize = 6;
+    /// Aurora bands kept. Every band costs a pass over every pixel, so a file with thousands
+    /// of them would freeze rendering.
+    pub const MAX_BANDS: usize = 8;
+    /// Stripe `width` bounds, in image heights.
+    pub const STRIPE_WIDTH_RANGE: (f32, f32) = (0.001, 2.0);
+    /// Stripe `gap` bounds, in image heights.
+    pub const STRIPE_GAP_RANGE: (f32, f32) = (0.001, 4.0);
+    /// Angles are bounded so a hostile file cannot feed trigonometry huge or NaN values.
+    pub const ANGLE_RANGE: (f32, f32) = (-720.0, 720.0);
+
+    /// The spec with every parameter that drives render time or memory bounded, for specs that
+    /// come from files other people made. Values the built-in presets use are untouched, so
+    /// they render byte for byte as before. `File` paths are validated elsewhere.
+    pub fn clamped(&self) -> WallpaperSpec {
+        let fix = |v: f32, (lo, hi): (f32, f32), fallback: f32| {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fallback
+            }
+        };
+        let cap = |v: &[Rgb], n: usize| v.iter().copied().take(n).collect::<Vec<_>>();
+        match self {
+            WallpaperSpec::Solid { color, grain } => WallpaperSpec::Solid {
+                color: *color,
+                grain: fix(*grain, (0.0, 1.0), 0.0),
+            },
+            WallpaperSpec::Linear { stops, angle_deg } => WallpaperSpec::Linear {
+                stops: cap(stops, Self::MAX_STOPS),
+                angle_deg: fix(*angle_deg, Self::ANGLE_RANGE, 0.0),
+            },
+            WallpaperSpec::Mesh { colors, seed } => WallpaperSpec::Mesh {
+                colors: cap(colors, Self::MAX_MESH_COLORS),
+                seed: *seed,
+            },
+            WallpaperSpec::Stripes {
+                bg,
+                stripe,
+                angle_deg,
+                width,
+                gap,
+            } => WallpaperSpec::Stripes {
+                bg: *bg,
+                stripe: *stripe,
+                angle_deg: fix(*angle_deg, Self::ANGLE_RANGE, 0.0),
+                width: fix(*width, Self::STRIPE_WIDTH_RANGE, 0.06),
+                gap: fix(*gap, Self::STRIPE_GAP_RANGE, 0.2),
+            },
+            WallpaperSpec::Aurora {
+                base_top,
+                base_bottom,
+                bands,
+                seed,
+            } => WallpaperSpec::Aurora {
+                base_top: *base_top,
+                base_bottom: *base_bottom,
+                bands: cap(bands, Self::MAX_BANDS),
+                seed: *seed,
+            },
+            WallpaperSpec::File { .. } | WallpaperSpec::Synthwave { .. } => self.clone(),
+        }
+    }
+}
+
 type Vec3 = [f32; 3];
 
 struct SplitMix64(u64);
@@ -456,7 +525,7 @@ pub fn render(spec: &WallpaperSpec, width: u32, height: u32) -> RgbImage {
         return img;
     }
     let aspect = width as f32 / height as f32;
-    let painter = Painter::new(spec, aspect, (width, height));
+    let painter = Painter::new(&spec.clamped(), aspect, (width, height));
     let grain = match &painter {
         Painter::Solid { grain, .. } => *grain,
         _ => 0.0,

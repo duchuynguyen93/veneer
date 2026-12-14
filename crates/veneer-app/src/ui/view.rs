@@ -2,6 +2,7 @@
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::TitleBar;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -142,6 +143,7 @@ impl VeneerApp {
         let preset = self.effective(ix);
         let ring = theme::ui_accent_color(preset.look.accent);
         let selected = ix == self.selected;
+        let imported = self.is_imported(ix);
         let thumb = mock_screen(
             &preset,
             self.previews.get(&preset.id).cloned(),
@@ -177,7 +179,31 @@ impl VeneerApp {
                             s.border_color(theme::color(theme::BORDER_STRONG))
                         }
                     })
-                    .child(thumb),
+                    .relative()
+                    .child(thumb)
+                    .when(imported, |d| {
+                        d.child(
+                            div()
+                                .id(("delete-theme", ix))
+                                .absolute()
+                                .top(px(10.))
+                                .right(px(10.))
+                                .size(px(24.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(theme::color(theme::BG).opacity(0.78))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::color(theme::DANGER).opacity(0.9)))
+                                .tooltip(tip(self.tr("ui.pack.delete_tip")))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.ask_delete(ix, cx);
+                                }))
+                                .child(icon("trash-2", 13., theme::color(theme::TEXT))),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -190,6 +216,35 @@ impl VeneerApp {
                         theme::TEXT_2
                     }))
                     .child(preset.name.clone()),
+            )
+    }
+
+    /// Small text button on the right of the presets header.
+    fn rail_button(
+        &self,
+        id: &'static str,
+        glyph: &str,
+        label: String,
+        on_click: ClickHandler,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .h(px(28.))
+            .px(px(10.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::color(theme::SURFACE_2)))
+            .on_click(on_click)
+            .child(icon(glyph, 14., theme::color(theme::TEXT_3)))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::color(theme::TEXT_2))
+                    .child(label),
             )
     }
 
@@ -350,8 +405,19 @@ impl VeneerApp {
         // and the preset strip below it fall off the window.
         let banner = self.blocked_banner();
         let banner_h = if banner.is_some() { 52.0 } else { 0.0 };
-        let below =
-            banner_h + 20.0 + 56.0 + 24.0 + 16.0 + 6.0 + (THUMB_W - 8.0) * 9.0 / 16.0 + 40.0 + 12.0;
+        let has_imported = self.presets.len() > self.builtin_len;
+        // Group labels over the two groups of cards, only while there is an imported group.
+        let group_h = if has_imported { 22.0 } else { 0.0 };
+        let below = banner_h
+            + group_h
+            + 20.0
+            + 56.0
+            + 24.0
+            + 24.0
+            + 6.0
+            + (THUMB_W - 8.0) * 9.0 / 16.0
+            + 40.0
+            + 12.0;
         let max_h = f32::from(vp.height) - TITLE_BAR_H - STAGE_PAD * 2.0 - below;
         let screen_w = (stage_w - STAGE_PAD * 2.0)
             .min(max_h * 16.0 / 9.0)
@@ -373,9 +439,33 @@ impl VeneerApp {
             spread_radius: px(0.),
             inset: false,
         }]);
-        let cards: Vec<_> = (0..self.presets.len())
+        let builtin_cards: Vec<_> = (0..self.builtin_len)
             .map(|ix| self.preset_card(ix, cx).into_any_element())
             .collect();
+        let imported_cards: Vec<_> = (self.builtin_len..self.presets.len())
+            .map(|ix| self.preset_card(ix, cx).into_any_element())
+            .collect();
+        let group = |label: String, cards: Vec<AnyElement>| {
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(overline(&label))
+                .child(div().flex().flex_row().gap(px(12.)).children(cards))
+        };
+        let strip: Vec<AnyElement> = if has_imported {
+            vec![
+                group(self.tr("ui.pack.builtin"), builtin_cards).into_any_element(),
+                group(self.tr("ui.pack.imported"), imported_cards)
+                    .pl(px(16.))
+                    .border_l_1()
+                    .border_color(theme::color(theme::BORDER))
+                    .into_any_element(),
+            ]
+        } else {
+            builtin_cards
+        };
 
         div()
             .relative()
@@ -449,19 +539,47 @@ impl VeneerApp {
                     .child(
                         div()
                             .mt(px(24.))
-                            .mb(px(12.))
-                            .child(overline(&self.tr("ui.presets"))),
+                            .mb(px(8.))
+                            .h(px(28.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(overline(&self.tr("ui.presets")))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(4.))
+                                    .child(self.rail_button(
+                                        "import-theme",
+                                        "download",
+                                        self.tr("ui.pack.import"),
+                                        Box::new(cx.listener(|this, _, _, cx| {
+                                            this.choose_import_file(cx)
+                                        })),
+                                    ))
+                                    .child(self.rail_button(
+                                        "export-theme",
+                                        "upload",
+                                        self.tr("ui.pack.export"),
+                                        Box::new(cx.listener(|this, _, window, cx| {
+                                            this.open_export(window, cx)
+                                        })),
+                                    )),
+                            ),
                     )
                     .child(
                         div()
                             .id("strip")
+                            .track_scroll(&self.strip_scroll)
                             .w_full()
                             .flex()
                             .flex_row()
                             .gap(px(12.))
                             .overflow_x_scroll()
                             .pb(px(6.))
-                            .children(cards),
+                            .children(strip),
                     ),
             )
             .children(self.report_sheet(cx))
@@ -592,6 +710,200 @@ impl VeneerApp {
         )
     }
 
+    /// Frame of the small confirmation dialogs: icon + title, body rows, right-aligned buttons.
+    fn dialog_frame(
+        &self,
+        glyph: &str,
+        glyph_color: Hsla,
+        title: String,
+        body: Vec<AnyElement>,
+        buttons: Vec<Stateful<Div>>,
+    ) -> Div {
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::color(0x000000).opacity(0.6))
+            .child(
+                div()
+                    .w(px(460.))
+                    .p(px(24.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .rounded(px(14.))
+                    .bg(theme::color(theme::SURFACE_2))
+                    .border_1()
+                    .border_color(theme::color(theme::BORDER_STRONG))
+                    .shadow(vec![BoxShadow {
+                        color: theme::color(0x000000).opacity(0.5),
+                        offset: point(px(0.), px(16.)),
+                        blur_radius: px(48.),
+                        spread_radius: px(0.),
+                        inset: false,
+                    }])
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(icon(glyph, 18., glyph_color))
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::color(theme::TEXT))
+                                    .child(title),
+                            ),
+                    )
+                    .children(body)
+                    .child(
+                        div()
+                            .mt(px(8.))
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap(px(8.))
+                            .children(buttons),
+                    ),
+            )
+    }
+
+    fn dialog_text(&self, text: String, color: u32) -> AnyElement {
+        div()
+            .text_size(px(13.))
+            .text_color(theme::color(color))
+            .child(text)
+            .into_any_element()
+    }
+
+    fn accent_now(&self) -> Hsla {
+        theme::ui_accent_color(self.effective(self.selected).look.accent)
+    }
+
+    /// "Import theme X by Y?" for a pack that was opened or picked.
+    fn import_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let p = self.pending_import.as_ref()?;
+        let ask = tf(
+            self.lang,
+            "ui.pack.import_ask",
+            &[("name", &p.name), ("author", &p.author)],
+        );
+        Some(self.dialog_frame(
+            "download",
+            theme::color(theme::TEXT_2),
+            self.tr("ui.pack.import_title"),
+            vec![
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::color(theme::TEXT))
+                    .child(ask)
+                    .into_any_element(),
+                self.dialog_text(self.tr("ui.pack.import_note"), theme::TEXT_2),
+            ],
+            vec![
+                self.dialog_button(
+                    "import-cancel",
+                    self.tr("ui.pack.cancel"),
+                    None,
+                    Box::new(cx.listener(|this, _, _, cx| this.cancel_import(cx))),
+                ),
+                self.dialog_button(
+                    "import-go",
+                    self.tr("ui.pack.import_confirm"),
+                    Some(self.accent_now()),
+                    Box::new(cx.listener(|this, _, window, cx| this.confirm_import(window, cx))),
+                ),
+            ],
+        ))
+    }
+
+    fn delete_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let ix = self.confirm_delete?;
+        let name = self.presets.get(ix)?.name.clone();
+        Some(self.dialog_frame(
+            "trash-2",
+            theme::color(theme::DANGER),
+            self.tr("ui.pack.delete_title"),
+            vec![
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::color(theme::TEXT))
+                    .child(tf(self.lang, "ui.pack.delete_ask", &[("name", &name)]))
+                    .into_any_element(),
+                self.dialog_text(self.tr("ui.pack.delete_body"), theme::TEXT_2),
+            ],
+            vec![
+                self.dialog_button(
+                    "delete-cancel",
+                    self.tr("ui.pack.cancel"),
+                    None,
+                    Box::new(cx.listener(|this, _, _, cx| this.cancel_delete(cx))),
+                ),
+                self.dialog_button(
+                    "delete-go",
+                    self.tr("ui.pack.delete_confirm"),
+                    Some(theme::color(theme::DANGER)),
+                    Box::new(
+                        cx.listener(|this, _, window, cx| this.confirm_delete_now(window, cx)),
+                    ),
+                )
+                .text_color(theme::color(theme::BG)),
+            ],
+        ))
+    }
+
+    fn export_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let input = self.export_author.as_ref()?;
+        let name = self.effective(self.selected).name;
+        Some(self.dialog_frame(
+            "upload",
+            theme::color(theme::TEXT_2),
+            self.tr("ui.pack.export_title"),
+            vec![
+                self.dialog_text(
+                    tf(self.lang, "ui.pack.export_body", &[("name", &name)]),
+                    theme::TEXT_2,
+                ),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(overline(&self.tr("ui.pack.author")))
+                    .child(Input::new(input))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::color(theme::TEXT_3))
+                            .child(self.tr("ui.pack.author_hint")),
+                    )
+                    .into_any_element(),
+            ],
+            vec![
+                self.dialog_button(
+                    "export-cancel",
+                    self.tr("ui.pack.cancel"),
+                    None,
+                    Box::new(cx.listener(|this, _, _, cx| this.cancel_export(cx))),
+                ),
+                self.dialog_button(
+                    "export-go",
+                    self.tr("ui.pack.choose_file"),
+                    Some(self.accent_now()),
+                    Box::new(cx.listener(|this, _, _, cx| this.confirm_export(cx))),
+                ),
+            ],
+        ))
+    }
+
     fn toast_pill(&self) -> Option<Div> {
         let key = self.toast?;
         Some(
@@ -648,6 +960,9 @@ impl Render for VeneerApp {
                     .child(self.render_inspector(cx)),
             )
             .children(self.lost_dialog(cx))
+            .children(self.import_dialog(cx))
+            .children(self.delete_dialog(cx))
+            .children(self.export_dialog(cx))
             .children(self.toast_pill())
     }
 }

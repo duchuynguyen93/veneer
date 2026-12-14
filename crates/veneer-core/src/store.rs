@@ -31,6 +31,8 @@ pub struct Settings {
     pub locked: BTreeSet<LockCategory>,
     /// Replace a slideshow or Windows Spotlight background too (default: leave it alone).
     pub replace_slideshow: bool,
+    /// Author name offered when exporting a theme.
+    pub author: String,
 }
 
 impl Default for Settings {
@@ -42,6 +44,7 @@ impl Default for Settings {
             presets: HashMap::new(),
             locked: BTreeSet::new(),
             replace_slideshow: false,
+            author: String::new(),
         }
     }
 }
@@ -114,6 +117,7 @@ impl PresetOverride {
         self.apply(&mut p);
         p.tweaks = p.tweaks.clamped();
         p.shell.bar = p.shell.bar.clamped();
+        p.look.wallpaper = p.look.wallpaper.clamped();
         p
     }
 }
@@ -172,6 +176,11 @@ impl Store {
     /// Where generated wallpapers live.
     pub fn wallpapers_dir(&self) -> PathBuf {
         self.cache.join("wallpapers")
+    }
+
+    /// Where imported `.veneer` themes live, one folder each.
+    pub fn themes_dir(&self) -> PathBuf {
+        self.cache.join("themes")
     }
 
     fn restored_path(&self) -> PathBuf {

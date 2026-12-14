@@ -30,7 +30,12 @@ fn load_fonts(cx: &mut App) {
 fn main() {
     veneer_win::set_dpi_awareness();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if !args.is_empty() {
+    // A single `.veneer` argument (Explorer's "open with") opens the window and asks to import.
+    if let [one] = args.as_slice()
+        && one.to_ascii_lowercase().ends_with(".veneer")
+    {
+        let _ = app::LAUNCH_PACK.set(std::path::PathBuf::from(one));
+    } else if !args.is_empty() {
         // The release exe is a GUI-subsystem program: borrow the parent's console to print.
         veneer_win::attach_parent_console();
         std::process::exit(cli::run(&args));

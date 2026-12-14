@@ -1,10 +1,12 @@
-//! Command line: `veneer apply|restore|reset|status`. Any argument means "no window".
+//! Command line: `veneer apply|restore|reset|status|import|export`. Any argument means "no
+//! window", except a single `.veneer` file, which opens the window (see `main`).
 
+use veneer_core::packs::{self, PackMeta};
 use veneer_core::{
-    ApplyOptions, ApplyReport, Backend, CoreError, Outcome, Reason, Settings, Store, presets,
+    ApplyOptions, ApplyReport, Backend, CoreError, Outcome, Reason, Settings, Store,
 };
 
-use crate::app::{make_backend, open_store};
+use crate::app::{all_presets, make_backend, open_store};
 use crate::i18n::{Lang, t};
 
 const USAGE: &str = "Veneer: one-click Windows 11 theming
@@ -18,11 +20,16 @@ Usage:
   veneer restore                 put the PC back as it was before Veneer
   veneer reset                   reset to the Windows default look
   veneer status                  Windows build, snapshot, marker, selected preset
+  veneer import <file.veneer>    add a theme pack to your presets
+  veneer export <preset-id> <file.veneer> [--author NAME]
+                                 save a preset, with your tweaks, as a shareable theme pack
+                                 (the author defaults to the name last used in the window)
+  veneer <file.veneer>           open the window and ask whether to import the pack
   veneer --help
 
 Output lines are `[ok]`, `[skip]` or `[fail]`, then the item and the reason.
 Exit codes: 0 done, 1 some item failed, 2 could not run (unknown preset, original look lost
-without --force, Windows not supported).";
+without --force, Windows not supported, a theme pack that cannot be read or written).";
 
 fn text(key: &str) -> String {
     t(Lang::En, key).into_owned()
@@ -73,11 +80,19 @@ pub fn run(args: &[String]) -> i32 {
         println!("{USAGE}");
         return 0;
     }
-    if !matches!(command, "apply" | "restore" | "reset" | "status") {
+    if !matches!(
+        command,
+        "apply" | "restore" | "reset" | "status" | "import" | "export"
+    ) {
         eprintln!("unknown command {command:?}\n\n{USAGE}");
         return 2;
     }
     let store = open_store();
+    match command {
+        "import" => return import(args, &store),
+        "export" => return export(args, &store),
+        _ => {}
+    }
     let mut backend = make_backend();
     let caps = backend.capabilities();
     if command == "status" {
@@ -130,7 +145,7 @@ fn apply(
         eprintln!("usage: veneer apply <preset-id> [--force]");
         std::process::exit(2);
     };
-    let presets = presets::builtin();
+    let presets = all_presets(store);
     let Some(base) = presets.iter().find(|p| &p.id == id) else {
         let ids: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
         eprintln!("no preset {id:?}; choose one of: {}", ids.join(", "));
@@ -146,6 +161,82 @@ fn apply(
         veneer_core::apply_preset_force_new_snapshot(backend, store, &preset, &opts)
     } else {
         veneer_core::apply_preset(backend, store, &preset, &opts)
+    }
+}
+
+/// `veneer import <file>`: no backend needed, only the theme folder.
+fn import(args: &[String], store: &Store) -> i32 {
+    let [_, file] = args else {
+        eprintln!("usage: veneer import <file.veneer>");
+        return 2;
+    };
+    match packs::import_pack(store, std::path::Path::new(file)) {
+        Ok(done) => {
+            println!(
+                "[ok] imported {:?} by {} as {}",
+                done.name, done.meta.author, done.id
+            );
+            for w in &done.warnings {
+                println!("[note] {w}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            2
+        }
+    }
+}
+
+/// `veneer export <id> <file> [--author NAME]`: the preset with the user's saved tweaks.
+fn export(args: &[String], store: &Store) -> i32 {
+    let usage = "usage: veneer export <preset-id> <file.veneer> [--author NAME]";
+    let mut positional = Vec::new();
+    let mut author = None;
+    let mut rest = args.iter().skip(1);
+    while let Some(a) = rest.next() {
+        if a == "--author" {
+            match rest.next() {
+                Some(name) => author = Some(name.clone()),
+                None => {
+                    eprintln!("{usage}");
+                    return 2;
+                }
+            }
+        } else {
+            positional.push(a);
+        }
+    }
+    let [id, file] = positional.as_slice() else {
+        eprintln!("{usage}");
+        return 2;
+    };
+    let presets = all_presets(store);
+    let Some(base) = presets.iter().find(|p| &p.id == *id) else {
+        let ids: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+        eprintln!("no preset {id:?}; choose one of: {}", ids.join(", "));
+        return 2;
+    };
+    let settings = store.load_settings().unwrap_or_default();
+    let preset = match settings.presets.get(*id) {
+        Some(ov) => ov.resolve(base),
+        None => base.clone(),
+    };
+    let author = author
+        .filter(|a| !a.trim().is_empty())
+        .unwrap_or(settings.author);
+    match packs::export_pack(&preset, &PackMeta::new(author), std::path::Path::new(file)) {
+        Ok(warnings) => {
+            println!("[ok] exported {:?} to {file}", preset.name);
+            for w in &warnings {
+                println!("[note] {w}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            2
+        }
     }
 }
 
