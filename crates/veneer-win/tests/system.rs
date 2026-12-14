@@ -509,4 +509,6 @@ fn ani_layout_experiments() {
             other => eprintln!("ANI VARIANT {name}: FAILS {other:?}"),
         }
     }
+    // Output of passing tests is hidden; fail on purpose so the log shows the findings.
+    panic!("diagnostic run: see the ANI VARIANT lines above");
 }
