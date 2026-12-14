@@ -31,6 +31,10 @@ pub const SIZES: [u32; 5] = [32, 48, 64, 96, 128];
 
 /// Frames of an animated cursor (`.ani`).
 pub const ANI_FRAMES: usize = 12;
+/// Size of the one image in each `.ani` frame. Windows refuses (`LoadCursorFromFileW` returns
+/// null, no error code) an `.ani` whose frames hold several images, as measured on Windows 11
+/// in CI, so a frame is a single-image `.cur`. 48 px sits between 100% and 200% scaling.
+pub const ANI_FRAME_SIZE: u32 = 48;
 /// Display time of one frame, in jiffies (1/60 s).
 const ANI_JIFFIES: u32 = 3;
 
@@ -756,16 +760,26 @@ fn dib(rgba: &[u8], size: u32) -> Vec<u8> {
 
 /// A `.cur` file: ICO container of type 2 holding one image per entry of [`SIZES`].
 pub fn cur_bytes(role: CursorRole, look: &CursorLook, frame: usize) -> Vec<u8> {
-    let images: Vec<Vec<u8>> = SIZES
+    cur_bytes_sized(role, look, frame, &SIZES)
+}
+
+/// A `.cur` file with one image per entry of `sizes`.
+pub fn cur_bytes_sized(
+    role: CursorRole,
+    look: &CursorLook,
+    frame: usize,
+    sizes: &[u32],
+) -> Vec<u8> {
+    let images: Vec<Vec<u8>> = sizes
         .iter()
         .map(|&s| dib(&frame_rgba(role, look, s, frame), s))
         .collect();
     let mut out = Vec::new();
     put_u16(&mut out, 0);
     put_u16(&mut out, 2);
-    put_u16(&mut out, SIZES.len() as u16);
-    let mut offset = 6 + 16 * SIZES.len() as u32;
-    for (&s, image) in SIZES.iter().zip(&images) {
+    put_u16(&mut out, sizes.len() as u16);
+    let mut offset = 6 + 16 * sizes.len() as u32;
+    for (&s, image) in sizes.iter().zip(&images) {
         let (hx, hy) = role.hotspot(s);
         out.push(s as u8);
         out.push(s as u8);
@@ -793,7 +807,8 @@ fn chunk(out: &mut Vec<u8>, id: &[u8; 4], data: &[u8]) {
     }
 }
 
-/// An `.ani` file: RIFF `ACON` with the header, the per-step rate and a `fram` list of `.cur`s.
+/// An `.ani` file: RIFF `ACON` with the header, the per-step rate and a `fram` list of
+/// single-image `.cur`s (see [`ANI_FRAME_SIZE`]).
 pub fn ani_bytes(role: CursorRole, look: &CursorLook) -> Vec<u8> {
     let mut anih = Vec::new();
     put_u32(&mut anih, 36);
@@ -811,7 +826,11 @@ pub fn ani_bytes(role: CursorRole, look: &CursorLook) -> Vec<u8> {
     }
     let mut frames = b"fram".to_vec();
     for f in 0..ANI_FRAMES {
-        chunk(&mut frames, b"icon", &cur_bytes(role, look, f));
+        chunk(
+            &mut frames,
+            b"icon",
+            &cur_bytes_sized(role, look, f, &[ANI_FRAME_SIZE]),
+        );
     }
     let mut body = b"ACON".to_vec();
     chunk(&mut body, b"anih", &anih);
@@ -1068,6 +1087,10 @@ mod tests {
         }
     }
 
+    fn role_hot(size: u32) -> (u32, u32) {
+        CursorRole::Wait.hotspot(size)
+    }
+
     #[test]
     fn ani_chunks_add_up() {
         let bytes = ani_bytes(CursorRole::Wait, &look(CursorStyle::Rounded));
@@ -1099,7 +1122,10 @@ mod tests {
             let len = u32_at(&bytes, p + 4) as usize;
             assert_eq!(len % 2, 0, "cursor data is even sized, no padding needed");
             let cur = &bytes[p + 8..p + 8 + len];
-            assert_eq!(parse_cur(cur).len(), 5);
+            let images = parse_cur(cur);
+            assert_eq!(images.len(), 1, "Windows only loads one image per frame");
+            assert_eq!(images[0].size, ANI_FRAME_SIZE);
+            assert_eq!(images[0].hot, role_hot(48));
             p += 8 + len;
             frames += 1;
         }
