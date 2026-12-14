@@ -3,9 +3,13 @@
 //! workspace builds everywhere.
 
 #[cfg(windows)]
+pub mod agent;
+#[cfg(windows)]
 pub mod backend;
 #[cfg(windows)]
 pub mod diag;
+#[cfg(all(windows, feature = "testing"))]
+pub mod host_window;
 #[cfg(windows)]
 pub mod reg;
 #[cfg(windows)]
@@ -13,6 +17,8 @@ pub mod shell;
 pub mod single_instance;
 #[cfg(windows)]
 pub mod wallpaper;
+#[cfg(windows)]
+pub mod window_style;
 
 #[cfg(windows)]
 pub use backend::WinBackend;
@@ -23,13 +29,14 @@ use veneer_core::Backend;
 
 /// The Windows backend, or `None` on other platforms. Call it on the thread that will use the
 /// backend (COM is initialised there); see `veneer_core::BackendWorker`.
-pub fn new_backend() -> Option<Box<dyn Backend>> {
+pub fn new_backend(store: veneer_core::Store) -> Option<Box<dyn Backend>> {
     #[cfg(windows)]
     {
-        Some(Box::new(WinBackend::new()))
+        Some(Box::new(WinBackend::with_store(store)))
     }
     #[cfg(not(windows))]
     {
+        let _ = store;
         None
     }
 }

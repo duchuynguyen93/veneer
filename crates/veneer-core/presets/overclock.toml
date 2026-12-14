@@ -40,3 +40,7 @@ glow = 0.8
 
 [shell]
 widgets = ["system-stats", "clock"]
+
+[windows]
+border = "accent"
+dark_title = true

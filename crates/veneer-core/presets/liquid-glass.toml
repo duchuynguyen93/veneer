@@ -37,3 +37,8 @@ glow = 0.0
 
 [shell]
 widgets = ["clock", "now-playing"]
+
+[windows]
+corners = "round"
+backdrop = "acrylic"
+dark_title = true

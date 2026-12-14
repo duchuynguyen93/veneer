@@ -22,6 +22,9 @@ SolidCompression=yes
 WizardStyle=modern
 ; Registers the .veneer extension below; Explorer must be told.
 ChangesAssociations=yes
+; The window and the tray agent keep veneer.exe open: Setup asks the user to close them (the
+; names are the mutexes of `veneer-win::single_instance` and `veneer-win::agent`).
+AppMutex=Local\Veneer.Agent,Local\Veneer.App
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -50,3 +53,16 @@ Name: "{autodesktop}\Veneer"; Filename: "{app}\veneer.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\veneer.exe"; Description: "{cm:LaunchProgram,Veneer}"; Flags: nowait postinstall skipifsilent
+
+; Uninstall: put every restyled window back (the agent resets them and exits), then forget the
+; auto-start entry the app wrote at run time (it is not an [Registry] entry of ours, so the
+; installer cannot remove it by itself).
+[UninstallRun]
+Filename: "{app}\veneer.exe"; Parameters: "agent --shutdown"; Flags: runhidden; RunOnceId: "StopVeneerAgent"
+
+[Code]
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Veneer');
+end;

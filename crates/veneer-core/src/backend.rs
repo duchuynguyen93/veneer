@@ -10,6 +10,7 @@ use crate::model::{SearchMode, SystemLook, TaskbarAlign, ThemeMode};
 use crate::snapshot::{
     Captured, SettingKey, SettingValue, Snapshot, WallpaperKind, WallpaperOriginal,
 };
+use crate::window_style::WindowStyleConfig;
 
 /// Why something was skipped or failed. `key` is a locale key the UI translates; `detail` is
 /// raw text (an OS error, say) shown as is.
@@ -72,6 +73,7 @@ pub enum ApplyItemKind {
     Widgets,
     Wallpaper,
     Cursors,
+    WindowStyle,
     Snapshot,
     Restore,
     RestartExplorer,
@@ -93,6 +95,7 @@ impl ApplyItemKind {
             Self::Widgets => "report.widgets",
             Self::Wallpaper => "report.wallpaper",
             Self::Cursors => "report.cursors",
+            Self::WindowStyle => "report.window_style",
             Self::Snapshot => "report.snapshot",
             Self::Restore => "report.restore",
             Self::RestartExplorer => "report.restart_explorer",
@@ -100,7 +103,7 @@ impl ApplyItemKind {
         }
     }
 
-    pub const ALL: [ApplyItemKind; 16] = [
+    pub const ALL: [ApplyItemKind; 17] = [
         Self::ThemeMode,
         Self::AccentColor,
         Self::AccentSurfaces,
@@ -113,6 +116,7 @@ impl ApplyItemKind {
         Self::Widgets,
         Self::Wallpaper,
         Self::Cursors,
+        Self::WindowStyle,
         Self::Snapshot,
         Self::Restore,
         Self::RestartExplorer,
@@ -283,6 +287,10 @@ pub trait Backend {
     fn monitors(&self) -> Vec<MonitorInfo>;
     fn capabilities(&mut self) -> Capabilities;
     fn restart_explorer(&mut self) -> Result<(), BackendError>;
+    /// Hands the window-style settings to the background agent (and starts or stops it);
+    /// `None` turns window styling off. Not part of the snapshot: the Windows default is "no
+    /// attributes set", so turning it off is the whole restore.
+    fn set_window_style(&mut self, cfg: Option<&WindowStyleConfig>) -> Outcome;
     /// Called after an apply or a restore: tell the running system its settings changed
     /// (a `WM_SETTINGCHANGE` broadcast on Windows).
     fn notify_changed(&mut self) {}
@@ -364,6 +372,7 @@ pub struct MockBackend {
     monitors: Vec<MonitorInfo>,
     capabilities: Capabilities,
     marker: bool,
+    window_style: Option<WindowStyleConfig>,
     /// Keys whose writes fail, for tests.
     failing: BTreeSet<SettingKey>,
 }
@@ -396,12 +405,18 @@ impl MockBackend {
                 protected: BTreeSet::new(),
             },
             marker: false,
+            window_style: None,
             failing: BTreeSet::new(),
         }
     }
 
     pub fn state(&self) -> &MockState {
         &self.state
+    }
+
+    /// The last window-style config handed over (`None`: styling is off).
+    pub fn window_style(&self) -> Option<&WindowStyleConfig> {
+        self.window_style.as_ref()
     }
 
     pub fn set_wallpaper_file(&mut self, path: &Path) {
@@ -567,6 +582,11 @@ impl Backend for MockBackend {
 
     fn restart_explorer(&mut self) -> Result<(), BackendError> {
         Ok(())
+    }
+
+    fn set_window_style(&mut self, cfg: Option<&WindowStyleConfig>) -> Outcome {
+        self.window_style = cfg.cloned();
+        Outcome::Ok
     }
 
     fn marker(&self) -> bool {

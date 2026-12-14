@@ -296,6 +296,77 @@ impl ShellSpec {
     }
 }
 
+/// Corner rounding of other apps' windows (`DWMWA_WINDOW_CORNER_PREFERENCE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CornerStyle {
+    /// Veneer leaves the corners alone.
+    #[default]
+    Default,
+    Square,
+    Small,
+    Round,
+}
+
+/// Border colour of other apps' windows (`DWMWA_BORDER_COLOR`).
+///
+/// Serialized as a plain string for the unit variants (`"accent"`) and as `{ color = "#RRGGBB" }`
+/// for a custom colour, which reads well in a preset file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BorderStyle {
+    #[default]
+    Default,
+    /// No border at all.
+    None,
+    /// The preset's accent colour.
+    Accent,
+    Color(Rgb),
+}
+
+/// Title bar colour of other apps' windows (`DWMWA_CAPTION_COLOR`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptionStyle {
+    #[default]
+    Default,
+    /// The preset's accent colour.
+    Accent,
+    Color(Rgb),
+}
+
+/// Material behind the title bar of other apps' windows (`DWMWA_SYSTEMBACKDROP_TYPE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Backdrop {
+    #[default]
+    Default,
+    None,
+    Mica,
+    Acrylic,
+    Tabbed,
+}
+
+/// How Veneer restyles other apps' windows while the agent runs. The all-default value means
+/// "touch no window".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct WindowStyle {
+    pub corners: CornerStyle,
+    pub border: BorderStyle,
+    pub caption: CaptionStyle,
+    pub backdrop: Backdrop,
+    /// Force the dark title bar (`DWMWA_USE_IMMERSIVE_DARK_MODE`).
+    pub dark_title: bool,
+}
+
+impl WindowStyle {
+    /// True when Veneer would change nothing.
+    pub fn is_default(&self) -> bool {
+        *self == WindowStyle::default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct Preset {
@@ -305,6 +376,9 @@ pub struct Preset {
     pub look: SystemLook,
     pub tweaks: Tweaks,
     pub shell: ShellSpec,
+    /// Other apps' windows; absent in older files and packs, meaning "leave them alone".
+    #[serde(default)]
+    pub windows: WindowStyle,
 }
 
 impl SystemLook {

@@ -10,7 +10,8 @@ use veneer_core::packs::{
 };
 use veneer_core::presets::builtin;
 use veneer_core::{
-    CursorSpec, CursorStyle, Preset, PresetOverride, Rgb, Settings, Store, WallpaperSpec,
+    Backdrop, BorderStyle, CaptionStyle, CornerStyle, CursorSpec, CursorStyle, Preset,
+    PresetOverride, Rgb, Settings, Store, WallpaperSpec, WindowStyle,
 };
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -172,6 +173,46 @@ fn a_pack_without_a_cursor_field_imports_as_keep() {
     import_pack(&env.store, &p).unwrap();
     let back = list_imported(&env.store).pop().unwrap();
     assert_eq!(back.look.cursor, CursorSpec::Keep);
+}
+
+#[test]
+fn a_pack_without_a_windows_field_imports_as_untouched_windows() {
+    let env = env();
+    let text = theme_toml(&with_id("old-windows"), 1, |t| {
+        assert!(
+            t.remove("windows").is_some(),
+            "the preset has window styling to remove"
+        );
+    });
+    let p = write_pack(&env, "old.veneer", &[("theme.toml", text.as_bytes())]);
+    import_pack(&env.store, &p).unwrap();
+    let back = list_imported(&env.store).pop().unwrap();
+    assert!(back.windows.is_default());
+}
+
+#[test]
+fn window_style_travels_in_a_pack() {
+    let env = env();
+    let mut original = with_id("styled");
+    original.windows = WindowStyle {
+        corners: CornerStyle::Small,
+        border: BorderStyle::Color(Rgb(0x12, 0x34, 0x56)),
+        caption: CaptionStyle::Accent,
+        backdrop: Backdrop::Tabbed,
+        dark_title: true,
+    };
+    let out = env.root.join("styled.veneer");
+    export_pack(&original, &PackMeta::new("x"), &out).unwrap();
+    let mut zip = zip::ZipArchive::new(fs::File::open(&out).unwrap()).unwrap();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("theme.toml").unwrap(), &mut text).unwrap();
+    assert!(
+        text.contains("#123456") && text.contains("tabbed"),
+        "{text}"
+    );
+    import_pack(&env.store, &out).unwrap();
+    let back = list_imported(&env.store).pop().unwrap();
+    assert_eq!(back.windows, original.windows);
 }
 
 #[test]

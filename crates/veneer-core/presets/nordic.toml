@@ -39,3 +39,8 @@ glow = 0.0
 
 [shell]
 widgets = ["clock", "calendar"]
+
+[windows]
+corners = "round"
+caption = { color = "#2E3440" }
+dark_title = true

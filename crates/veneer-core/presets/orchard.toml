@@ -47,3 +47,8 @@ margin = 8.0
 align = "center"
 icon_size = 40.0
 use_veneer_bar = true
+
+[windows]
+corners = "round"
+border = "none"
+backdrop = "mica"

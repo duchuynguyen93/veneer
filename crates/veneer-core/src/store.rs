@@ -8,12 +8,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::model::{
-    BarAlign, BarEdge, CursorSpec, Preset, Rgb, SearchMode, TaskbarAlign, ThemeMode,
+    Backdrop, BarAlign, BarEdge, BorderStyle, CaptionStyle, CornerStyle, CursorSpec, Preset, Rgb,
+    SearchMode, TaskbarAlign, ThemeMode,
 };
 use crate::snapshot::{LockCategory, SCHEMA_VERSION, Snapshot};
+use crate::window_style::WindowStyleConfig;
 
 const SNAPSHOT_FILE: &str = "original-snapshot.json";
 const SETTINGS_FILE: &str = "settings.json";
+const WINDOW_STYLE_FILE: &str = "window-style.json";
 
 /// Current `settings.json` layout version.
 pub const SETTINGS_VERSION: u32 = 1;
@@ -35,6 +38,8 @@ pub struct Settings {
     pub replace_slideshow: bool,
     /// Author name offered when exporting a theme.
     pub author: String,
+    /// Executables whose windows the agent never restyles (file names).
+    pub window_exclude: Vec<String>,
 }
 
 impl Default for Settings {
@@ -47,6 +52,7 @@ impl Default for Settings {
             locked: BTreeSet::new(),
             replace_slideshow: false,
             author: String::new(),
+            window_exclude: Vec::new(),
         }
     }
 }
@@ -110,6 +116,11 @@ overrides! {
         bar_icon_size: f32 => shell.bar.icon_size,
         bar_use_veneer_bar: bool => shell.bar.use_veneer_bar,
         cursor: CursorSpec => look.cursor,
+        window_corners: CornerStyle => windows.corners,
+        window_border: BorderStyle => windows.border,
+        window_caption: CaptionStyle => windows.caption,
+        window_backdrop: Backdrop => windows.backdrop,
+        window_dark_title: bool => windows.dark_title,
     }
 }
 
@@ -210,6 +221,20 @@ impl Store {
             write_atomic(&self.restored_path(), paths.join("\n").as_bytes())
                 .map_err(|_| std::io::Error::other("cannot write the leftover wallpaper list"))
         };
+    }
+
+    /// What the agent reads (see `WindowStyleConfig`). Machine-local, so in the cache folder.
+    pub fn window_style_path(&self) -> PathBuf {
+        self.cache.join(WINDOW_STYLE_FILE)
+    }
+
+    /// `None` when the file is missing or unreadable (the agent then styles nothing).
+    pub fn load_window_style(&self) -> Option<WindowStyleConfig> {
+        serde_json::from_slice(&fs::read(self.window_style_path()).ok()?).ok()
+    }
+
+    pub fn save_window_style(&self, cfg: &WindowStyleConfig) -> Result<(), CoreError> {
+        write_atomic(&self.window_style_path(), &serde_json::to_vec_pretty(cfg)?)
     }
 
     pub fn log_path(&self) -> PathBuf {

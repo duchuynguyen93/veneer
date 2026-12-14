@@ -46,3 +46,7 @@ edge = "top"
 thickness = 32.0
 length = 1.0
 use_veneer_bar = true
+
+[windows]
+border = "accent"
+dark_title = true
