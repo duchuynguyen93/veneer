@@ -6,7 +6,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use veneer_core::{
     Backdrop, BarEdge, BorderStyle, CaptionStyle, CornerStyle, CursorSpec, CursorStyle,
-    LockCategory, Preset, Rgb, SearchMode, SettingKey, SystemLook, TaskbarAlign,
+    LockCategory, Preset, Rgb, SearchMode, SettingKey, SystemLook, TaskbarAlign, WallpaperSpec,
 };
 
 use std::sync::Arc;
@@ -370,6 +370,128 @@ impl VeneerApp {
             )
     }
 
+    /// Wide quiet button inside a card.
+    fn card_button(
+        &self,
+        id: &'static str,
+        glyph: &str,
+        label: String,
+        on_click: ClickHandler,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .w_full()
+            .h(px(36.))
+            .px(px(12.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(10.))
+            .bg(theme::color(theme::SURFACE_3))
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.85))
+            .on_click(on_click)
+            .child(icon(glyph, 14., theme::color(theme::TEXT_3)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.))
+                    .text_color(theme::color(theme::TEXT))
+                    .child(label),
+            )
+    }
+
+    /// Where the wallpaper comes from: the preset, the user's picture, or the one already on
+    /// the PC (the "Wallpaper" lock of "Keep mine").
+    fn wallpaper_card(&self, p: &Preset, cx: &mut Context<Self>) -> Div {
+        #[derive(PartialEq)]
+        enum Source {
+            Preset,
+            Mine,
+            Keep,
+        }
+        let own = self
+            .settings
+            .presets
+            .get(&p.id)
+            .and_then(|o| o.wallpaper.as_ref());
+        let source = if self.settings.locked.contains(&LockCategory::Wallpaper) {
+            Source::Keep
+        } else if own.is_some() {
+            Source::Mine
+        } else {
+            Source::Preset
+        };
+        let has_own = own.is_some();
+        let segment = |label: &str, on: bool, handler: ClickHandler| Segment {
+            label: self.tr(label).into(),
+            selected: on,
+            on_click: handler,
+        };
+        let segments = vec![
+            segment(
+                "opt.wall_preset",
+                source == Source::Preset,
+                Box::new(cx.listener(|this, _, _, cx| this.follow_preset_wallpaper(cx))),
+            ),
+            segment(
+                "opt.wall_mine",
+                source == Source::Mine,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    if has_own {
+                        this.use_own_wallpaper(cx);
+                    } else {
+                        this.choose_wallpaper(cx);
+                    }
+                })),
+            ),
+            segment(
+                "opt.wall_keep",
+                source == Source::Keep,
+                Box::new(cx.listener(|this, _, _, cx| {
+                    this.toggle_lock(LockCategory::Wallpaper, true, cx)
+                })),
+            ),
+        ];
+        let mut card = card(&self.tr("card.wallpaper")).child(segmented(
+            "wallpaper-source",
+            segments,
+            32.,
+            true,
+        ));
+        card = match (&source, own) {
+            (Source::Keep, _) => card.child(self.note("wall.note_keep")),
+            (Source::Mine, Some(WallpaperSpec::File { path })) => {
+                let file = std::path::Path::new(path)
+                    .file_name()
+                    .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+                card.child(self.card_button(
+                    "wallpaper-choose",
+                    "palette",
+                    format!("{file} · {}", self.tr("wall.choose")),
+                    Box::new(cx.listener(|this, _, _, cx| this.choose_wallpaper(cx))),
+                ))
+            }
+            _ => card.child(self.note("wall.note_preset")),
+        };
+        card.child(div().h(px(4.)))
+            .child(self.card_button(
+                "wallpaper-accent",
+                "sparkles",
+                self.tr("wall.accent"),
+                Box::new(cx.listener(|this, _, _, cx| this.accent_from_wallpaper(cx))),
+            ))
+            .child(self.card_button(
+                "wallpaper-save",
+                "layers",
+                self.tr("wall.save"),
+                Box::new(cx.listener(|this, _, window, cx| this.open_save_as(window, cx))),
+            ))
+    }
+
     fn render_accent_card(&self, p: &Preset, cx: &mut Context<Self>) -> Div {
         let base_accent = self.presets[self.selected].look.accent;
         let dot = |ix: usize, c: Rgb, dashed: bool, cx: &mut Context<Self>| {
@@ -651,6 +773,7 @@ impl VeneerApp {
 
     fn tab_look(&self, p: &Preset, accent: Hsla, cx: &mut Context<Self>) -> Vec<Div> {
         vec![
+            self.wallpaper_card(p, cx),
             self.render_accent_card(p, cx),
             self.windows_card(p, accent, cx),
             self.soon_card(

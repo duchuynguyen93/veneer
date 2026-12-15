@@ -2,6 +2,7 @@
 //! and the store, and writes nothing (no wallpaper is rendered, no snapshot is taken).
 
 use super::*;
+use crate::model::CursorStyle;
 use crate::store::Settings;
 
 /// One thing an apply would change. `from` and `to` are language-neutral tokens (`on`, `off`,
@@ -211,7 +212,7 @@ fn cursor_change(
                 None
             }
         }
-        CursorSpec::Generated { .. } => {
+        CursorSpec::Generated { style, .. } => {
             let look = CursorLook::from_spec(spec)?;
             let own = dir.join(look.hash8());
             let same = matches!(
@@ -222,7 +223,13 @@ fn cursor_change(
             if same {
                 None
             } else {
-                change(if ours { "veneer" } else { "other" }, "veneer")
+                // Name the style: "veneer" on both sides would read "Veneer → Veneer".
+                let to = match style {
+                    CursorStyle::Classic => "cursor_classic",
+                    CursorStyle::Rounded => "cursor_rounded",
+                    CursorStyle::Pixel => "cursor_pixel",
+                };
+                change(if ours { "veneer" } else { "other" }, to)
             }
         }
     }
@@ -422,6 +429,15 @@ mod tests {
         let count = |k| changes.iter().filter(|c| c.kind == k).count();
         assert_eq!(count(ApplyItemKind::Cursors), 1);
         assert_eq!(count(ApplyItemKind::WindowStyle), 1);
+        // The cursor line names the style, never "Veneer -> Veneer".
+        let c = changes
+            .iter()
+            .find(|c| c.kind == ApplyItemKind::Cursors)
+            .unwrap();
+        assert_eq!(
+            (c.from.as_str(), c.to.as_str()),
+            ("other", "cursor_classic")
+        );
         let w = changes
             .iter()
             .find(|c| c.kind == ApplyItemKind::WindowStyle)

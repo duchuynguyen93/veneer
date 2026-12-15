@@ -13,7 +13,7 @@ use veneer_core::packs::{self, PackError, PackMeta, PackWarning};
 use veneer_core::{
     ApplyItem, ApplyItemKind, ApplyOptions, ApplyReport, Backend, BackendWorker, BarEdge, BarSpec,
     Capabilities, CoreError, CursorSpec, LockCategory, MockBackend, Outcome, PlannedChange, Preset,
-    PresetOverride, Reason, Settings, Store, presets, report_took_effect,
+    PresetOverride, Reason, Settings, Store, WallpaperSpec, palette, presets, report_took_effect,
 };
 
 use crate::i18n::{Lang, t, tf};
@@ -228,6 +228,10 @@ pub struct VeneerApp {
     pub backend: SharedBackend,
     pub selected: usize,
     pub previews: HashMap<String, Arc<Image>>,
+    /// Previews of the pictures users chose as a wallpaper, by file path.
+    custom_previews: HashMap<String, Arc<Image>>,
+    /// The name field of "Save as new theme"; the dialog is open while this is `Some`.
+    pub save_name: Option<Entity<InputState>>,
     pub sliders: Vec<(Knob, Entity<SliderState>)>,
     _subs: Vec<Subscription>,
     pub has_snapshot: bool,
@@ -345,6 +349,8 @@ impl VeneerApp {
             backend,
             selected,
             previews: HashMap::new(),
+            custom_previews: HashMap::new(),
+            save_name: None,
             sliders: Vec::new(),
             _subs: Vec::new(),
             has_snapshot,
@@ -386,6 +392,7 @@ impl VeneerApp {
         }
         theme::apply(cx, initial.look.accent);
         this.generate_previews(cx);
+        this.generate_custom_previews(cx);
         this.load_capabilities(cx);
         if let Some(path) = LAUNCH_PACK.get() {
             this.begin_import(path.clone(), cx);
@@ -613,6 +620,220 @@ impl VeneerApp {
             });
         })
         .detach();
+    }
+
+    /// The picture the stage shows for `p` (the effective preset): the user's own wallpaper if
+    /// they chose one, else the preset's rendered wallpaper.
+    pub fn preview_of(&self, p: &Preset) -> Option<Arc<Image>> {
+        let own = self
+            .settings
+            .presets
+            .get(&p.id)
+            .and_then(|o| o.wallpaper.as_ref());
+        if let Some(WallpaperSpec::File { path }) = own
+            && let Some(img) = self.custom_previews.get(path)
+        {
+            return Some(img.clone());
+        }
+        self.previews.get(&p.id).cloned()
+    }
+
+    /// Previews for every wallpaper picture chosen so far that has none yet. The picture is
+    /// cropped to 16:9 the way Windows "fill" shows it.
+    fn generate_custom_previews(&mut self, cx: &mut Context<Self>) {
+        let mut paths: Vec<String> = self
+            .settings
+            .presets
+            .values()
+            .filter_map(|o| match &o.wallpaper {
+                Some(WallpaperSpec::File { path }) if !self.custom_previews.contains_key(path) => {
+                    Some(path.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        paths.sort();
+        paths.dedup();
+        if paths.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let rendered = cx
+                .background_executor()
+                .spawn(async move {
+                    paths
+                        .into_iter()
+                        .map(|path| {
+                            let png = fill_preview(&path);
+                            (path, png)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                for (path, png) in rendered {
+                    match png {
+                        Some(bytes) => {
+                            this.custom_previews
+                                .insert(path, Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
+                        }
+                        None => log::warn!("preview of {path} failed"),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---- wallpaper ----------------------------------------------------------------------------
+
+    /// "My picture": the native picker.
+    pub fn choose_wallpaper(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(self.tr("wall.pick_prompt").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |this, cx| this.use_wallpaper_file(path, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Checks the picture off the UI thread (PNG/JPEG, the limits packs use), then makes it the
+    /// selected preset's wallpaper.
+    pub fn use_wallpaper_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let p = path.clone();
+            let checked = cx
+                .background_executor()
+                .spawn(async move { packs::check_image_file(&p) })
+                .await;
+            let _ = this.update(cx, |this, cx| match checked {
+                Ok(_) => {
+                    let spec = WallpaperSpec::File {
+                        path: path.to_string_lossy().into_owned(),
+                    };
+                    this.settings.locked.remove(&LockCategory::Wallpaper);
+                    this.edit_preset(true, cx, |p| p.look.wallpaper = spec);
+                    this.generate_custom_previews(cx);
+                }
+                Err(e) => this.show_pack_error("wall.bad_image", &e, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// "Preset's": the wallpaper the preset generates, and Veneer may change it again.
+    pub fn follow_preset_wallpaper(&mut self, cx: &mut Context<Self>) {
+        let base = self.presets[self.selected].look.wallpaper.clone();
+        self.settings.locked.remove(&LockCategory::Wallpaper);
+        self.edit_preset(true, cx, |p| p.look.wallpaper = base);
+    }
+
+    /// "My picture" when one is already chosen: stop keeping the current wallpaper.
+    pub fn use_own_wallpaper(&mut self, cx: &mut Context<Self>) {
+        self.toggle_lock(LockCategory::Wallpaper, false, cx);
+    }
+
+    /// Sets the accent to the dominant colour of the wallpaper the preview shows.
+    pub fn accent_from_wallpaper(&mut self, cx: &mut Context<Self>) {
+        let p = self.effective(self.selected);
+        let current = p.look.accent;
+        let spec = p.look.wallpaper;
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move {
+                    let img = match &spec {
+                        WallpaperSpec::File { path } => image::open(path).ok()?.to_rgba8(),
+                        generated => {
+                            image::DynamicImage::ImageRgb8(veneer_core::render(generated, 256, 144))
+                                .to_rgba8()
+                        }
+                    };
+                    Some(palette::accent_from_image(&img, current))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match found {
+                Some(c) if c != current => {
+                    this.edit_preset(true, cx, |p| p.look.accent = c);
+                    this.show_toast("wall.accent_toast", cx);
+                }
+                _ => this.show_toast("wall.no_accent_toast", cx),
+            });
+        })
+        .detach();
+    }
+
+    /// "Save as new theme…": asks for a name first.
+    pub fn open_save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.effective(self.selected).name;
+        let hint = self.tr("ui.save.name");
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(hint)
+                .default_value(name)
+        });
+        input.update(cx, |i, cx| i.focus(window, cx));
+        self.save_name = Some(input);
+        cx.notify();
+    }
+
+    pub fn cancel_save_as(&mut self, cx: &mut Context<Self>) {
+        self.save_name = None;
+        cx.notify();
+    }
+
+    /// Builds a pack from the effective preset, installs it through the import path and selects
+    /// the new theme. The preset it came from keeps the user's changes.
+    pub fn confirm_save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = &self.save_name else {
+            return;
+        };
+        let name = input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.save_name = None;
+        let mut preset = self.effective(self.selected);
+        // The tagline of a built-in preset is translated by id; the saved theme gets the text.
+        preset.tagline = self.tagline(&preset);
+        let author = self.settings.author.clone();
+        let store = self.store.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let done = cx
+                .background_executor()
+                .spawn(async move { packs::save_as_theme(&store, &preset, &name, &author) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match done {
+                Ok(done) => {
+                    this.reload_imported(Some(&done.id));
+                    this.generate_previews(cx);
+                    let ix = this.selected;
+                    this.select(ix, window, cx);
+                    this.strip_scroll.scroll_to_item(1);
+                    // A taken id getting a suffix is no news here; a dropped picture is.
+                    let notes: Vec<_> = done
+                        .warnings
+                        .into_iter()
+                        .filter(|w| !matches!(w, PackWarning::IdChanged { .. }))
+                        .collect();
+                    if !this.show_pack_notes(&notes, cx) {
+                        this.show_toast("ui.save.toast", cx);
+                    }
+                }
+                Err(e) => this.show_pack_error("ui.save.failed", &e, cx),
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Whether preset `ix` is an imported theme (and so can be deleted).
@@ -1258,6 +1479,7 @@ impl VeneerApp {
         self.confirm.is_some()
             || self.message.is_some()
             || self.export_author.is_some()
+            || self.save_name.is_some()
             || self.pending_import.is_some()
             || self.confirm_delete.is_some()
             || self.changes_open
@@ -1274,6 +1496,8 @@ impl VeneerApp {
             self.message = None;
         } else if self.export_author.is_some() {
             self.export_author = None;
+        } else if self.save_name.is_some() {
+            self.save_name = None;
         } else if self.pending_import.is_some() {
             self.pending_import = None;
         } else if self.confirm_delete.is_some() {
@@ -1572,6 +1796,17 @@ impl VeneerApp {
                         }
                         "pack-delete" => this.ask_delete(this.selected, cx),
                         "pack-export" => this.open_export(window, cx),
+                        "wallpaper" => this.use_wallpaper_file(PathBuf::from(arg), cx),
+                        "wallpaper-preset" => this.follow_preset_wallpaper(cx),
+                        "accent-wallpaper" => this.accent_from_wallpaper(cx),
+                        "save-as" => this.open_save_as(window, cx),
+                        "save-name" => {
+                            if let Some(input) = &this.save_name {
+                                let arg = arg.to_string();
+                                input.update(cx, |i, cx| i.set_value(arg, window, cx));
+                            }
+                        }
+                        "save-go" => this.confirm_save_as(window, cx),
                         "diag" => this.copy_diagnostics(cx),
                         "restore" => this.ask_restore(cx),
                         "reset" => this.ask_reset(cx),
@@ -1641,4 +1876,28 @@ impl VeneerApp {
         })
         .detach();
     }
+}
+
+/// A wallpaper picture as a 16:9 preview PNG: centre-cropped to the aspect ratio, then shrunk.
+fn fill_preview(path: &str) -> Option<Vec<u8>> {
+    let img = image::open(path).ok()?.to_rgb8();
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (tw, th) = PREVIEW_SIZE;
+    // Largest crop with the preview's aspect ratio, centred.
+    let (cw, ch) = if u64::from(w) * u64::from(th) > u64::from(h) * u64::from(tw) {
+        ((u64::from(h) * u64::from(tw) / u64::from(th)) as u32, h)
+    } else {
+        (w, (u64::from(w) * u64::from(th) / u64::from(tw)) as u32)
+    };
+    let (cw, ch) = (cw.clamp(1, w), ch.clamp(1, h));
+    let cropped = image::imageops::crop_imm(&img, (w - cw) / 2, (h - ch) / 2, cw, ch).to_image();
+    let small = image::imageops::resize(&cropped, tw, th, image::imageops::FilterType::Triangle);
+    let mut png = Vec::new();
+    small
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+    Some(png)
 }

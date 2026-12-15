@@ -14,6 +14,7 @@ use crate::model::{
     SearchMode, TaskbarAlign, ThemeMode,
 };
 use crate::snapshot::{LockCategory, SCHEMA_VERSION, Snapshot};
+use crate::wallpaper::WallpaperSpec;
 use crate::window_style::WindowStyleConfig;
 
 const SNAPSHOT_FILE: &str = "original-snapshot.json";
@@ -133,6 +134,7 @@ overrides! {
         bar_align: BarAlign => shell.bar.align,
         bar_icon_size: f32 => shell.bar.icon_size,
         bar_use_veneer_bar: bool => shell.bar.use_veneer_bar,
+        wallpaper: WallpaperSpec => look.wallpaper,
         cursor: CursorSpec => look.cursor,
         window_corners: CornerStyle => windows.corners,
         window_border: BorderStyle => windows.border,
