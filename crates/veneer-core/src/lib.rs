@@ -24,8 +24,9 @@ pub use backend::{
     MonitorInfo, Outcome, Reason, WallpaperPlan, build_report, look_values,
 };
 pub use engine::{
-    ApplyOptions, apply_preset, apply_preset_force_new_snapshot, capture_before_write,
-    reset_to_windows_default, restore_original, write_wallpaper,
+    ApplyOptions, PlannedChange, apply_preset, apply_preset_force_new_snapshot,
+    capture_before_write, plan_changes, reset_to_windows_default, restore_original,
+    write_wallpaper,
 };
 pub use error::{BackendError, CoreError};
 pub use model::{
@@ -37,7 +38,7 @@ pub use snapshot::{
     Captured, LockCategory, RestoreTarget, SettingKey, SettingValue, SlideshowOriginal, Snapshot,
     WallpaperKind, WallpaperOriginal,
 };
-pub use store::{PresetOverride, Settings, Store};
+pub use store::{AppliedRecord, PresetOverride, Settings, Store, report_took_effect};
 pub use wallpaper::{WallpaperSpec, render};
 pub use window_style::{DwmValues, WindowInfo, WindowStyleConfig};
 pub use worker::BackendWorker;

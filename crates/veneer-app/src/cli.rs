@@ -118,17 +118,34 @@ pub fn run(args: &[String]) -> i32 {
             return 2;
         }
     }
+    // One engine run at a time across the window, the agent and other command lines.
+    let _lock = match veneer_win::apply_lock::acquire(veneer_win::apply_lock::DEFAULT_WAIT) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
     let result = match command {
         "apply" => apply(args, &store, backend.as_mut()),
         "restore" => match veneer_core::restore_original(backend.as_mut(), &store) {
-            Ok(Some(r)) => Ok(r),
+            Ok(Some(r)) => {
+                if !r.has_failures() {
+                    let _ = store.clear_applied();
+                }
+                Ok(r)
+            }
             Ok(None) => {
                 println!("Nothing to restore: Veneer has not changed this PC.");
                 return 0;
             }
             Err(e) => Err(e),
         },
-        _ => veneer_core::reset_to_windows_default(backend.as_mut(), &store),
+        _ => veneer_core::reset_to_windows_default(backend.as_mut(), &store).inspect(|r| {
+            if !r.has_failures() {
+                let _ = store.clear_applied();
+            }
+        }),
     };
     match result {
         Ok(report) => finish(&report),
@@ -165,11 +182,17 @@ fn apply(
         None => base.clone(),
     };
     let opts = options(&settings);
-    if force {
-        veneer_core::apply_preset_force_new_snapshot(backend, store, &preset, &opts)
+    let report = if force {
+        veneer_core::apply_preset_force_new_snapshot(backend, store, &preset, &opts)?
     } else {
-        veneer_core::apply_preset(backend, store, &preset, &opts)
+        veneer_core::apply_preset(backend, store, &preset, &opts)?
+    };
+    if veneer_core::report_took_effect(&report)
+        && let Err(e) = store.record_applied(&preset)
+    {
+        eprintln!("warning: cannot record the applied preset: {e}");
     }
+    Ok(report)
 }
 
 /// `veneer agent [--shutdown | --autostart]`; `--autostart` is what the Run entry passes.

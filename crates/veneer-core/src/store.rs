@@ -42,6 +42,19 @@ pub struct Settings {
     pub author: String,
     /// Executables whose windows the agent never restyles (file names).
     pub window_exclude: Vec<String>,
+    /// The full preset (tweaks included) that the last successful apply wrote.
+    pub applied: Option<AppliedRecord>,
+    /// What `applied` replaced, for "Undo".
+    pub previous: Option<AppliedRecord>,
+    /// The welcome page was shown and dismissed.
+    pub welcomed: bool,
+}
+
+/// A preset as it was applied, and when (seconds since the Unix epoch).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AppliedRecord {
+    pub preset: Preset,
+    pub at: u64,
 }
 
 impl Default for Settings {
@@ -55,6 +68,9 @@ impl Default for Settings {
             replace_slideshow: false,
             author: String::new(),
             window_exclude: Vec::new(),
+            applied: None,
+            previous: None,
+            welcomed: false,
         }
     }
 }
@@ -355,7 +371,8 @@ impl Store {
     }
 
     /// Like [`Store::save_settings`], but `window_exclude` stays as it is on disk: the GUI does
-    /// not own that list (`veneer exclude` does), and its in-memory copy may be stale. When the
+    /// not own that list (`veneer exclude` does), and its in-memory copy may be stale. The same goes
+    /// for `applied` and `previous`. When the
     /// file cannot be read, `settings` is saved as it is.
     pub fn save_settings_keep_exclude(&self, settings: &Settings) -> Result<(), CoreError> {
         let mut merged = settings.clone();
@@ -364,7 +381,180 @@ impl Store {
             .and_then(|b| serde_json::from_slice::<Settings>(&b).ok());
         if let Some(disk) = on_disk {
             merged.window_exclude = disk.window_exclude;
+            // Written by jobs and the CLI (`record_applied`), never by the GUI's own edits.
+            merged.applied = disk.applied;
+            merged.previous = disk.previous;
         }
         self.save_settings(&merged)
+    }
+}
+
+impl Store {
+    /// Read-modify-write of `settings.json`, so a caller holding an older copy in memory
+    /// cannot lose what another process (the CLI, the agent) wrote meanwhile.
+    pub fn update_settings(&self, f: impl FnOnce(&mut Settings)) -> Result<(), CoreError> {
+        let mut s = self.load_settings()?;
+        f(&mut s);
+        self.save_settings(&s)
+    }
+
+    /// Modification time of `settings.json`; `None` when it does not exist.
+    pub fn settings_mtime(&self) -> Option<std::time::SystemTime> {
+        fs::metadata(self.dir.join(SETTINGS_FILE))
+            .and_then(|m| m.modified())
+            .ok()
+    }
+
+    /// Whether `settings.json` exists (it does not on the very first run).
+    pub fn settings_exist(&self) -> bool {
+        self.dir.join(SETTINGS_FILE).exists()
+    }
+
+    /// An apply wrote `preset`: it becomes `applied`, and what was applied before becomes
+    /// `previous`. Call only when the report was not all failures.
+    pub fn record_applied(&self, preset: &Preset) -> Result<(), CoreError> {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let preset = preset.clone();
+        self.update_settings(move |s| {
+            s.previous = s.applied.take();
+            s.applied = Some(AppliedRecord { preset, at });
+        })
+    }
+
+    /// An undo re-applied `previous`: it is `applied` again and there is nothing left to undo.
+    pub fn record_undone(&self) -> Result<(), CoreError> {
+        self.update_settings(|s| {
+            s.applied = s.previous.take();
+        })
+    }
+
+    /// After a clean Restore or Reset: nothing of Veneer's is applied any more.
+    pub fn clear_applied(&self) -> Result<(), CoreError> {
+        self.update_settings(|s| {
+            s.applied = None;
+            s.previous = None;
+        })
+    }
+}
+
+/// Whether a report is worth recording as "applied": it is not made of failures only.
+pub fn report_took_effect(report: &crate::backend::ApplyReport) -> bool {
+    report.items.is_empty()
+        || report
+            .items
+            .iter()
+            .any(|i| !matches!(i.outcome, crate::backend::Outcome::Failed(_)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{ApplyItem, ApplyItemKind, ApplyReport, Outcome, Reason};
+    use crate::presets;
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path());
+        (tmp, store)
+    }
+
+    #[test]
+    fn old_settings_files_still_load() {
+        let (_tmp, store) = store();
+        fs::write(
+            store.dir.join(SETTINGS_FILE),
+            br#"{"version":1,"language":"vi","selected":"aurora","author":"A","window_exclude":["x.exe"]}"#,
+        )
+        .unwrap();
+        let s = store.load_settings().unwrap();
+        assert_eq!(s.language.as_deref(), Some("vi"));
+        assert_eq!(s.window_exclude, vec!["x.exe".to_string()]);
+        assert_eq!(s.applied, None);
+        assert_eq!(s.previous, None);
+        assert!(!s.welcomed);
+    }
+
+    #[test]
+    fn record_applied_chains_previous() {
+        let (_tmp, store) = store();
+        let all = presets::builtin();
+        store.record_applied(&all[0]).unwrap();
+        let s = store.load_settings().unwrap();
+        assert_eq!(s.applied.as_ref().unwrap().preset.id, all[0].id);
+        assert!(s.previous.is_none());
+
+        store.record_applied(&all[1]).unwrap();
+        let s = store.load_settings().unwrap();
+        assert_eq!(s.applied.as_ref().unwrap().preset.id, all[1].id);
+        assert_eq!(s.previous.as_ref().unwrap().preset.id, all[0].id);
+    }
+
+    #[test]
+    fn undo_swaps_back_and_leaves_nothing_to_undo() {
+        let (_tmp, store) = store();
+        let all = presets::builtin();
+        store.record_applied(&all[0]).unwrap();
+        store.record_applied(&all[1]).unwrap();
+        store.record_undone().unwrap();
+        let s = store.load_settings().unwrap();
+        assert_eq!(s.applied.as_ref().unwrap().preset.id, all[0].id);
+        assert!(s.previous.is_none());
+        // Undo again with nothing to go back to: applied is cleared by the caller, not here.
+        store.record_undone().unwrap();
+        assert!(store.load_settings().unwrap().applied.is_none());
+    }
+
+    #[test]
+    fn clear_applied_forgets_both() {
+        let (_tmp, store) = store();
+        let all = presets::builtin();
+        store.record_applied(&all[0]).unwrap();
+        store.record_applied(&all[1]).unwrap();
+        store.clear_applied().unwrap();
+        let s = store.load_settings().unwrap();
+        assert!(s.applied.is_none() && s.previous.is_none());
+    }
+
+    #[test]
+    fn record_keeps_other_settings_and_applied_roundtrips_tweaks() {
+        let (_tmp, store) = store();
+        store
+            .update_settings(|s| {
+                s.author = "me".into();
+                s.welcomed = true;
+            })
+            .unwrap();
+        let mut p = presets::builtin()[0].clone();
+        p.tweaks.glow = 0.77;
+        store.record_applied(&p).unwrap();
+        let s = store.load_settings().unwrap();
+        assert_eq!(s.author, "me");
+        assert!(s.welcomed);
+        assert_eq!(s.applied.unwrap().preset, p);
+    }
+
+    #[test]
+    fn only_all_failed_reports_are_not_recorded() {
+        let failed = |n: usize| ApplyReport {
+            items: (0..n)
+                .map(|_| ApplyItem {
+                    item: ApplyItemKind::Wallpaper,
+                    outcome: Outcome::Failed(Reason::error("x")),
+                })
+                .collect(),
+            needs_explorer_restart: false,
+        };
+        assert!(!report_took_effect(&failed(2)));
+        let mut mixed = failed(1);
+        mixed.items.push(ApplyItem {
+            item: ApplyItemKind::Search,
+            outcome: Outcome::Ok,
+        });
+        assert!(report_took_effect(&mixed));
+        let mut skipped = failed(1);
+        skipped.items[0].outcome = Outcome::Skipped(Reason::new(Reason::LOCKED));
+        assert!(report_took_effect(&skipped));
     }
 }

@@ -31,6 +31,14 @@ icons!(
     "download",
     "upload",
     "trash-2",
+    "lock",
+    "list-checks",
+    "palette",
+    "layers",
+    "undo-2",
+    "chevron-right",
+    "chevron-down",
+    "arrow-right",
 );
 
 pub struct Assets;
