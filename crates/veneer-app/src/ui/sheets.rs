@@ -5,7 +5,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use veneer_core::{PlannedChange, SettingKey};
 
-use super::widgets::{ClickHandler, icon};
+use super::widgets::icon;
 use crate::app::{Confirm, VeneerApp};
 use crate::i18n::{has, tf};
 use crate::theme;
@@ -75,28 +75,32 @@ impl VeneerApp {
     }
 
     /// The small confirmation dialog of Restore and Reset: title, a sentence, Cancel and a
-    /// confirm button (red when `danger`).
+    /// confirm button (red when `danger`). Cancel and confirm go to `cancel_confirm` and
+    /// `confirm_now`.
     pub(super) fn confirm_dialog(
         &self,
-        glyph: &str,
         title: String,
         body: String,
         confirm_label: String,
         danger: bool,
-        on_cancel: ClickHandler,
-        on_confirm: ClickHandler,
+        cx: &mut Context<Self>,
     ) -> Div {
         let accent = if danger {
             theme::color(theme::DANGER)
         } else {
             self.accent_now()
         };
-        let mut go = self.dialog_button("confirm-go", confirm_label, Some(accent), on_confirm);
+        let mut go = self.dialog_button(
+            "confirm-go",
+            confirm_label,
+            Some(accent),
+            Box::new(cx.listener(|this, _, _, cx| this.confirm_now(cx))),
+        );
         if danger {
             go = go.text_color(theme::color(theme::BG));
         }
         self.dialog_frame(
-            glyph,
+            if danger { "monitor" } else { "rotate-ccw" },
             if danger {
                 theme::color(theme::DANGER)
             } else {
@@ -105,7 +109,12 @@ impl VeneerApp {
             title,
             vec![self.dialog_text(body, theme::TEXT_2)],
             vec![
-                self.dialog_button("confirm-cancel", self.tr("ui.pack.cancel"), None, on_cancel),
+                self.dialog_button(
+                    "confirm-cancel",
+                    self.tr("ui.pack.cancel"),
+                    None,
+                    Box::new(cx.listener(|this, _, _, cx| this.cancel_confirm(cx))),
+                ),
                 go,
             ],
         )
@@ -113,32 +122,21 @@ impl VeneerApp {
 
     /// Restore or Reset waiting for a "yes".
     pub(super) fn confirm_sheet(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let which = self.confirm?;
-        let (glyph, title, body, label, danger) = match which {
+        let (title, body, label, danger) = match self.confirm? {
             Confirm::Restore => (
-                "rotate-ccw",
                 "ui.confirm.restore_title",
                 "ui.confirm.restore_body",
                 "ui.confirm.restore_go",
                 false,
             ),
             Confirm::Reset => (
-                "monitor",
                 "ui.confirm.reset_title",
                 "ui.confirm.reset_body",
                 "ui.confirm.reset_go",
                 true,
             ),
         };
-        Some(self.confirm_dialog(
-            glyph,
-            self.tr(title),
-            self.tr(body),
-            self.tr(label),
-            danger,
-            Box::new(cx.listener(|this, _, _, cx| this.cancel_confirm(cx))),
-            Box::new(cx.listener(|this, _, _, cx| this.confirm_now(cx))),
-        ))
+        Some(self.confirm_dialog(self.tr(title), self.tr(body), self.tr(label), danger, cx))
     }
 
     /// "Will change N items": one row per change, `from -> to`.

@@ -94,8 +94,9 @@ mod tests {
     #[test]
     fn a_free_lock_can_be_taken_again_after_release() {
         // Generous waits: the other test of this file holds the same system-wide mutex briefly.
-        let a = acquire(Duration::from_secs(5)).expect("first");
-        drop(a);
+        {
+            let _first = acquire(Duration::from_secs(5)).expect("first");
+        }
         let _b = acquire(Duration::from_secs(5)).expect("second");
     }
 

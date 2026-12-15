@@ -1465,10 +1465,15 @@ impl VeneerApp {
         else {
             return;
         };
+        // `VENEER_DEMO_MS` slows the steps down for slow screenshot scripts.
+        let pace: u64 = std::env::var("VENEER_DEMO_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1500);
         cx.spawn_in(window, async move |this, cx| {
             for step in script.split(',') {
                 cx.background_executor()
-                    .timer(Duration::from_millis(1500))
+                    .timer(Duration::from_millis(pace))
                     .await;
                 let step = step.trim().to_string();
                 let _ = this.update_in(cx, |this, window, cx| {
@@ -1597,6 +1602,29 @@ impl VeneerApp {
                                 _ => this.dock_soon_open = true,
                             }
                             cx.notify();
+                        }
+                        "shot" => {
+                            // macOS only: capture this window to `$VENEER_SHOT_DIR/<arg>.png`.
+                            cx.activate(true);
+                            let b = window.bounds();
+                            let region = format!(
+                                "{},{},{},{}",
+                                f32::from(b.origin.x) as i32,
+                                f32::from(b.origin.y) as i32,
+                                f32::from(b.size.width) as i32,
+                                f32::from(b.size.height) as i32
+                            );
+                            let dir = std::env::var("VENEER_SHOT_DIR").unwrap_or_default();
+                            let file = format!("{dir}/{arg}.png");
+                            cx.spawn(async move |_, cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(900))
+                                    .await;
+                                let _ = std::process::Command::new("screencapture")
+                                    .args(["-x", "-R", &region, &file])
+                                    .status();
+                            })
+                            .detach();
                         }
                         "undo" => this.undo(cx),
                         "close" => this.dismiss(cx),
