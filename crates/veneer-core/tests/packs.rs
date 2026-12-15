@@ -590,6 +590,33 @@ fn unused_images_are_ignored_with_a_warning() {
 }
 
 #[test]
+fn bidi_and_invisible_characters_are_refused() {
+    let env = env();
+    for c in [
+        '\u{061C}', '\u{180E}', '\u{200B}', '\u{200F}', '\u{202A}', '\u{202E}', '\u{2060}',
+        '\u{2064}', '\u{2066}', '\u{206F}', '\u{FEFF}',
+    ] {
+        for field in ["name", "tagline"] {
+            let text = theme_toml(&orchard(), 1, |t| {
+                t.insert(field.into(), format!("ab{c}cd").into());
+            });
+            let p = write_pack(&env, "t.veneer", &[("theme.toml", text.as_bytes())]);
+            assert!(
+                matches!(import_pack(&env.store, &p), Err(PackError::BadField { .. })),
+                "U+{:04X} in {field}",
+                c as u32
+            );
+        }
+    }
+    // Ordinary non-ASCII text is still fine.
+    let text = theme_toml(&orchard(), 1, |t| {
+        t.insert("name".into(), "Vườn táo \u{1F34E}".into());
+    });
+    let p = write_pack(&env, "t.veneer", &[("theme.toml", text.as_bytes())]);
+    assert!(import_pack(&env.store, &p).is_ok());
+}
+
+#[test]
 fn texts_are_checked() {
     let env = env();
     let long_name = "n".repeat(41);

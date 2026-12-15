@@ -84,16 +84,13 @@ impl WinBackend {
         }
     }
 
+    /// Keys whose parent Windows refuses to open for writing (policy, UCPD). Only opens keys;
+    /// nothing is written, so this is safe to run when the app starts.
     fn probe_protected(&self) -> BTreeSet<SettingKey> {
         let mut protected = BTreeSet::new();
-        let defaults: std::collections::BTreeMap<_, _> =
-            look_values(&SystemLook::windows_default())
-                .into_iter()
-                .collect();
         for key in ALL_KEYS {
-            if let Loc::Reg(path, name) = reg::loc(key)
-                && let Some(dummy) = defaults.get(&key)
-                && let Err(e) = reg::probe_write(path, name, dummy)
+            if let Loc::Reg(path, _) = reg::loc(key)
+                && let Err(e) = reg::probe_open_for_write(path)
                 && reg::code(&e) == ACCESS_DENIED
             {
                 protected.insert(key);
@@ -192,23 +189,31 @@ impl Backend for WinBackend {
             Err(e) => return Captured::Unreadable(e),
         };
         let position = desktop.position().ok();
-        let original = |kind, per_monitor| {
+        let original = |kind, per_monitor, slideshow| {
             Captured::Value(WallpaperOriginal {
                 kind,
                 per_monitor,
                 per_monitor_backup: Vec::new(),
                 position,
+                slideshow,
             })
         };
         match desktop.is_slideshow() {
-            Ok(true) => return original(WallpaperKind::Slideshow, Vec::new()),
+            Ok(true) => {
+                // Without the sources Restore can only tell the user to switch it back on.
+                let slideshow = desktop
+                    .slideshow()
+                    .inspect_err(|e| log::warn!("cannot read the slideshow: {}", describe(e)))
+                    .ok();
+                return original(WallpaperKind::Slideshow, Vec::new(), slideshow);
+            }
             Ok(false) => {}
             Err(e) => return Captured::Unreadable(describe(&e)),
         }
         // UNCERTAIN: Windows Spotlight on the desktop is detected from this flag alone.
         // `veneer-probe` dumps the key so the real condition can be confirmed.
         if reg::dword(&reg::read_hkcu(reg::SPOTLIGHT, "EnabledState")) == Some(1) {
-            return original(WallpaperKind::Spotlight, Vec::new());
+            return original(WallpaperKind::Spotlight, Vec::new(), None);
         }
         let monitors = match desktop.monitors() {
             Ok(m) => m,
@@ -224,7 +229,7 @@ impl Backend for WinBackend {
         }
         match per_monitor.first() {
             None => match desktop.background_color() {
-                Ok(rgb) => original(WallpaperKind::SolidColor { rgb }, Vec::new()),
+                Ok(rgb) => original(WallpaperKind::SolidColor { rgb }, Vec::new(), None),
                 Err(e) => Captured::Unreadable(describe(&e)),
             },
             Some((_, first)) => original(
@@ -233,6 +238,7 @@ impl Backend for WinBackend {
                     backup_copy: None,
                 },
                 per_monitor,
+                None,
             ),
         }
     }
@@ -266,9 +272,17 @@ impl Backend for WinBackend {
                     Err(e) => fail(e),
                 }
             }
-            // Never touched in M1, so there is nothing to put back.
-            WallpaperKind::Slideshow | WallpaperKind::Spotlight | WallpaperKind::Unknown => {
-                return Outcome::Skipped(Reason::new(Reason::WALLPAPER_SLIDESHOW));
+            WallpaperKind::Slideshow => match original.slideshow.as_ref() {
+                Some(s) if !s.paths.is_empty() => match desktop.set_slideshow(s) {
+                    Ok(()) => Outcome::Ok,
+                    Err(e) => fail(e),
+                },
+                // A snapshot from before the sources were recorded.
+                _ => return Outcome::Skipped(Reason::new(Reason::WALLPAPER_RESTORE_MANUAL)),
+            },
+            // Spotlight is switched on in Settings only.
+            WallpaperKind::Spotlight | WallpaperKind::Unknown => {
+                return Outcome::Skipped(Reason::new(Reason::WALLPAPER_RESTORE_MANUAL));
             }
         };
         if let Some(position) = original.position

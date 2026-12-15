@@ -302,11 +302,12 @@ fn plan_wallpaper(
     look: &SystemLook,
     locked: &BTreeSet<LockCategory>,
     replace_slideshow: bool,
+    snap: Option<&Snapshot>,
 ) -> Result<WallpaperPlan, CoreError> {
     if locked.contains(&LockCategory::Wallpaper) {
         return Ok(WallpaperPlan::Keep(Reason::new(Reason::LOCKED)));
     }
-    if !replace_slideshow && original_is_dynamic(backend, store.original_snapshot()?.as_ref()) {
+    if !replace_slideshow && original_is_dynamic(backend, snap) {
         return Ok(WallpaperPlan::Keep(Reason::new(
             Reason::WALLPAPER_SLIDESHOW,
         )));
@@ -449,22 +450,55 @@ fn write_cursors(backend: &mut dyn Backend, values: &[CursorWrite]) -> Outcome {
     outcome
 }
 
-/// Deletes generated cursor folders nobody needs: all but `current` and the ones the snapshot's
-/// captured values point into.
-fn prune_cursors(store: &Store, current: Option<&CursorLook>) {
+/// The folder name under `root` that a cursor value points into, if any. Also matches the
+/// unexpanded form (`%LOCALAPPDATA%\veneer\cursors\<hash>\...`) that a snapshot or the
+/// registry may hold, where only the tail identifies the folder.
+fn cursor_folder(root: &Path, value: &str) -> Option<String> {
+    let norm = |s: &str| s.to_lowercase().replace('\\', "/");
+    let value = norm(value);
+    let root = format!("{}/", norm(&root.to_string_lossy()).trim_end_matches('/'));
+    let rest = match value.strip_prefix(&root) {
+        Some(rest) => rest,
+        None if value.starts_with('%') => {
+            let (_, rest) = value.split_once("/veneer/cursors/")?;
+            rest
+        }
+        None => return None,
+    };
+    rest.split('/')
+        .next()
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+}
+
+/// Deletes generated cursor folders nobody needs: all but `current` and the ones that the
+/// cursor registry values as they are right now, or the snapshot's captured values, point into.
+/// When any of that cannot be read, nothing is deleted: a folder still in use is worse than a
+/// leftover one.
+fn prune_cursors(backend: &dyn Backend, store: &Store, current: Option<&CursorLook>) {
     let root = store.cursors_dir();
     let mut keep: Vec<String> = current.map(CursorLook::hash8).into_iter().collect();
-    if let Ok(Some(snap)) = store.original_snapshot() {
-        let norm = |s: &str| s.to_lowercase().replace('\\', "/");
-        let root_norm = format!("{}/", norm(&root.to_string_lossy()).trim_end_matches('/'));
-        for key in CURSOR_KEYS {
-            if let Some(Captured::Value(SettingValue::Str(s) | SettingValue::ExpandStr(s))) =
-                snap.settings.get(&key)
-                && let Some(rest) = norm(s).strip_prefix(&root_norm)
-                && let Some(name) = rest.split('/').next()
-            {
-                keep.push(name.to_string());
-            }
+    let mut add = |c: &Captured<SettingValue>| {
+        if let Captured::Value(SettingValue::Str(s) | SettingValue::ExpandStr(s)) = c
+            && let Some(name) = cursor_folder(&root, s)
+        {
+            keep.push(name);
+        }
+    };
+    for key in CURSOR_KEYS {
+        let now = backend.read(key);
+        if let Captured::Unreadable(why) = &now {
+            log::warn!("not pruning cursor folders: {key:?} is unreadable ({why})");
+            return;
+        }
+        add(&now);
+    }
+    match store.original_snapshot() {
+        Ok(Some(snap)) => snap.settings.values().for_each(&mut add),
+        Ok(None) => {}
+        Err(e) => {
+            log::warn!("not pruning cursor folders: cannot read the snapshot ({e})");
+            return;
         }
     }
     cursor::prune(&root, &keep);
@@ -533,6 +567,16 @@ fn apply_look(
         _ => (opts.locked.clone(), opts.replace_slideshow),
     };
     let caps = backend.capabilities();
+    // Reset has to work whatever state the snapshot file is in. A snapshot from a newer Veneer
+    // is then treated as absent and left alone: nothing is captured, so it is never replaced.
+    let (snap, snap_blocked) = match store.original_snapshot() {
+        Ok(snap) => (snap, false),
+        Err(e) if mode == Mode::Reset => {
+            log::warn!("Reset: ignoring the snapshot ({e})");
+            (None, true)
+        }
+        Err(e) => return Err(e),
+    };
 
     // Keys that are not written: locked by the user, or refused by Windows.
     let mut extra: Vec<(ApplyItemKind, Outcome)> = Vec::new();
@@ -556,7 +600,15 @@ fn apply_look(
         }
     }
 
-    let plan = plan_wallpaper(backend, store, id, look, &locked, replace_slideshow)?;
+    let plan = plan_wallpaper(
+        backend,
+        store,
+        id,
+        look,
+        &locked,
+        replace_slideshow,
+        snap.as_ref(),
+    )?;
     let cursor_plan = plan_cursors(
         backend,
         store,
@@ -564,7 +616,7 @@ fn apply_look(
         &look.cursor,
         &caps,
         &locked,
-        store.original_snapshot()?.as_ref(),
+        snap.as_ref(),
     )?;
     if let CursorPlan::Write { capture: true, .. } = &cursor_plan {
         keys.extend(CURSOR_KEYS);
@@ -576,7 +628,9 @@ fn apply_look(
         ));
     } else {
         let writes_wallpaper = !matches!(plan, WallpaperPlan::Keep(_));
-        capture_before_write(backend, store, &keys, writes_wallpaper)?;
+        if !snap_blocked {
+            capture_before_write(backend, store, &keys, writes_wallpaper)?;
+        }
         // Set on every apply that has a snapshot, so a marker write that failed earlier is
         // retried.
         if store.snapshot_exists() && !backend.marker() {
@@ -591,8 +645,12 @@ fn apply_look(
         CursorPlan::Nothing => {}
         CursorPlan::Skip(reason) => extra.push((ApplyItemKind::Cursors, Outcome::Skipped(reason))),
         CursorPlan::Write { values, look, .. } => {
-            extra.push((ApplyItemKind::Cursors, write_cursors(backend, &values)));
-            prune_cursors(store, look.as_ref());
+            let outcome = write_cursors(backend, &values);
+            // A failed write may have left the registry half old, half new: keep every folder.
+            if !matches!(outcome, Outcome::Failed(_)) {
+                prune_cursors(backend, store, look.as_ref());
+            }
+            extra.push((ApplyItemKind::Cursors, outcome));
         }
     }
     if let Some(outcome) = window_style_outcome(backend, look, windows, opts, &locked, mode) {
@@ -696,8 +754,9 @@ pub fn restore_original(
         // The wallpaper backup stays on disk: the system may now point at it.
         store.clear_original_snapshot()?;
         if snap.settings.keys().any(|k| k.is_cursor()) {
-            // The system points at the user's own cursors again.
-            cursor::prune(&store.cursors_dir(), &[]);
+            // The system points at the user's own cursors again, unless the snapshot was taken
+            // while ours were set: whatever the registry points at now stays.
+            prune_cursors(backend, store, None);
         }
         record_leftover_wallpapers(backend, store);
     }

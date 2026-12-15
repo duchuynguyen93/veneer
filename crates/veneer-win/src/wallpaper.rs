@@ -1,13 +1,16 @@
 //! `IDesktopWallpaper`: per-monitor wallpapers, position, background colour, slideshow state.
 
-use veneer_core::Rgb;
+use veneer_core::{Rgb, SlideshowOriginal};
 use windows::Win32::Foundation::COLORREF;
+use windows::Win32::System::Com::IBindCtx;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
 };
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    DESKTOP_WALLPAPER_POSITION, DSS_SLIDESHOW, DesktopWallpaper, IDesktopWallpaper,
+    DESKTOP_SLIDESHOW_OPTIONS, DESKTOP_WALLPAPER_POSITION, DSS_SLIDESHOW, DesktopWallpaper,
+    IDesktopWallpaper, SHCreateShellItemArrayFromIDLists, SHParseDisplayName, SIGDN_FILESYSPATH,
 };
 use windows::core::{Error, HSTRING, IUnknown, PCWSTR, PWSTR};
 
@@ -163,5 +166,62 @@ impl Desktop {
 
     pub fn is_slideshow(&self) -> Result<bool, Error> {
         Ok(self.status_bits()? & DSS_SLIDESHOW.0 != 0)
+    }
+
+    /// The folders or pictures the slideshow draws from, and its options.
+    pub fn slideshow(&self) -> Result<SlideshowOriginal, Error> {
+        // SAFETY: plain COM calls on live interfaces; the path strings are freed by `take`.
+        unsafe {
+            let items = self.wp.GetSlideshow()?;
+            let mut paths = Vec::new();
+            for i in 0..items.GetCount()? {
+                let item = items.GetItemAt(i)?;
+                paths.push(take(item.GetDisplayName(SIGDN_FILESYSPATH)?));
+            }
+            let mut options = DESKTOP_SLIDESHOW_OPTIONS(0);
+            let mut tick = 0u32;
+            self.wp.GetSlideshowOptions(&mut options, &mut tick)?;
+            Ok(SlideshowOriginal {
+                paths,
+                options: options.0 as u32,
+                tick_ms: tick,
+            })
+        }
+    }
+
+    /// Switches the slideshow back on with these sources and options.
+    pub fn set_slideshow(&self, slideshow: &SlideshowOriginal) -> Result<(), Error> {
+        let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
+        let result = (|| {
+            for path in &slideshow.paths {
+                let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+                // SAFETY: `pidl` receives a COM-allocated list, freed below.
+                unsafe {
+                    SHParseDisplayName(
+                        &HSTRING::from(path.as_str()),
+                        None::<&IBindCtx>,
+                        &mut pidl,
+                        0,
+                        None,
+                    )?;
+                }
+                pidls.push(pidl);
+            }
+            let list: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| p.cast_const()).collect();
+            // SAFETY: the lists in `list` stay alive until after both calls.
+            unsafe {
+                let items = SHCreateShellItemArrayFromIDLists(&list)?;
+                self.wp.SetSlideshow(&items)?;
+                self.wp.SetSlideshowOptions(
+                    DESKTOP_SLIDESHOW_OPTIONS(slideshow.options as i32),
+                    slideshow.tick_ms,
+                )
+            }
+        })();
+        for pidl in pidls {
+            // SAFETY: each list came from `SHParseDisplayName` and is freed exactly once.
+            unsafe { CoTaskMemFree(Some(pidl as *const _)) };
+        }
+        result
     }
 }

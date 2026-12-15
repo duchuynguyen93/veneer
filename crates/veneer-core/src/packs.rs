@@ -238,7 +238,22 @@ fn with_suffix(base: &str, n: u32) -> String {
 // ---------------------------------------------------------------------------------------------
 // Validation
 
-/// Trims, then rejects control characters and too-long text.
+/// Invisible and bidirectional formatting characters: they can make a name read differently
+/// from what it is (U+202E reverses what follows).
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Trims, then rejects control and invisible characters and too-long text.
 fn clean(
     value: &str,
     field: &'static str,
@@ -253,7 +268,7 @@ fn clean(
         });
     }
     if v.chars()
-        .any(|c| c.is_control() && !(allow_newline && c == '\n'))
+        .any(|c| (c.is_control() && !(allow_newline && c == '\n')) || is_invisible(c))
     {
         return Err(PackError::BadField {
             field,
@@ -263,11 +278,11 @@ fn clean(
     Ok(v.to_string())
 }
 
-/// Drops control characters and cuts to `max`; for text we write ourselves.
+/// Drops control and invisible characters and cuts to `max`; for text we write ourselves.
 fn lossy(value: &str, max: usize) -> String {
     value
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !is_invisible(*c))
         .take(max)
         .collect::<String>()
         .trim()

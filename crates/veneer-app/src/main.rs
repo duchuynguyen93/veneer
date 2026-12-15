@@ -44,10 +44,18 @@ fn main() {
     // One window per user: a second launch hands its `.veneer` argument over and quits. Only
     // the GUI path gets here, so CLI subcommands are never held back by a running window.
     let store = app::open_store();
+    // The first instance has another working directory, so a relative path would point
+    // nowhere (or somewhere else). `absolute` does not follow symlinks.
+    let handoff = args.first().map(|a| {
+        std::path::absolute(a)
+            .unwrap_or_else(|_| std::path::PathBuf::from(a))
+            .to_string_lossy()
+            .into_owned()
+    });
     let _instance = match veneer_win::single_instance::acquire(
         "Veneer.App",
         &store.cache_dir(),
-        args.first().map(String::as_str),
+        handoff.as_deref(),
     ) {
         veneer_win::single_instance::Instance::Running => return,
         veneer_win::single_instance::Instance::First(guard) => {

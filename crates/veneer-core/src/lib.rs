@@ -34,8 +34,8 @@ pub use model::{
     WidgetKind, WindowStyle,
 };
 pub use snapshot::{
-    Captured, LockCategory, RestoreTarget, SettingKey, SettingValue, Snapshot, WallpaperKind,
-    WallpaperOriginal,
+    Captured, LockCategory, RestoreTarget, SettingKey, SettingValue, SlideshowOriginal, Snapshot,
+    WallpaperKind, WallpaperOriginal,
 };
 pub use store::{PresetOverride, Settings, Store};
 pub use wallpaper::{WallpaperSpec, render};

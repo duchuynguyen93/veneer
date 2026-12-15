@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -145,16 +147,26 @@ pub struct Store {
     cache: PathBuf,
 }
 
-/// Writes through a temp file and renames, so a crash never leaves a half-written file.
+/// Writes through a temp file and renames, so a crash never leaves a half-written file. The
+/// temp name carries the process id (two processes never share one) and the data is synced
+/// before the rename, so a power cut cannot leave an empty file under the final name.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(".{}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
+    let write = || -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    };
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })?;
     Ok(())
 }
 
@@ -249,17 +261,45 @@ impl Store {
         self.dir.join("backup")
     }
 
+    /// The snapshot, `Ok(None)` when there is none.
+    ///
+    /// A file that does not parse (empty after a power cut, garbage) is moved aside to
+    /// `original-snapshot.corrupt-<unix secs>.json` and counts as no snapshot, so the app is
+    /// never stuck on it. A snapshot from a newer Veneer is `Err(UnsupportedSnapshot)` and
+    /// stays where it is: the newer version still needs it.
     pub fn original_snapshot(&self) -> Result<Option<Snapshot>, CoreError> {
-        match fs::read(self.snapshot_path()) {
-            Ok(bytes) => {
-                let snap: Snapshot = serde_json::from_slice(&bytes)?;
-                if snap.schema_version > SCHEMA_VERSION {
-                    return Err(CoreError::UnsupportedSnapshot(snap.schema_version));
+        let path = self.snapshot_path();
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let value: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
+        let newer = value
+            .as_ref()
+            .and_then(|v| v.get("schema_version")?.as_u64())
+            .filter(|v| *v > u64::from(SCHEMA_VERSION));
+        if let Some(v) = newer {
+            return Err(CoreError::UnsupportedSnapshot(
+                u32::try_from(v).unwrap_or(u32::MAX),
+            ));
+        }
+        match value.map(serde_json::from_value::<Snapshot>) {
+            Some(Ok(snap)) => Ok(Some(snap)),
+            _ => {
+                let secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let aside = path.with_file_name(format!("original-snapshot.corrupt-{secs}.json"));
+                match fs::rename(&path, &aside) {
+                    Ok(()) => log::warn!(
+                        "the snapshot could not be read; moved it to {}",
+                        aside.display()
+                    ),
+                    Err(e) => log::warn!("the snapshot could not be read or moved aside: {e}"),
                 }
-                Ok(Some(snap))
+                Ok(None)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
         }
     }
 
@@ -269,8 +309,14 @@ impl Store {
         write_atomic(&self.snapshot_path(), &serde_json::to_vec_pretty(snap)?)
     }
 
+    /// Whether a usable snapshot file is there. A corrupt one is moved aside first (see
+    /// [`Store::original_snapshot`]) and so does not count; one from a newer Veneer does.
     pub fn snapshot_exists(&self) -> bool {
-        self.snapshot_path().exists()
+        match self.original_snapshot() {
+            Ok(snap) => snap.is_some(),
+            Err(CoreError::UnsupportedSnapshot(_)) => true,
+            Err(_) => self.snapshot_path().exists(),
+        }
     }
 
     pub fn clear_original_snapshot(&self) -> Result<(), CoreError> {
@@ -306,5 +352,19 @@ impl Store {
             &self.dir.join(SETTINGS_FILE),
             &serde_json::to_vec_pretty(settings)?,
         )
+    }
+
+    /// Like [`Store::save_settings`], but `window_exclude` stays as it is on disk: the GUI does
+    /// not own that list (`veneer exclude` does), and its in-memory copy may be stale. When the
+    /// file cannot be read, `settings` is saved as it is.
+    pub fn save_settings_keep_exclude(&self, settings: &Settings) -> Result<(), CoreError> {
+        let mut merged = settings.clone();
+        let on_disk = fs::read(self.dir.join(SETTINGS_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Settings>(&b).ok());
+        if let Some(disk) = on_disk {
+            merged.window_exclude = disk.window_exclude;
+        }
+        self.save_settings(&merged)
     }
 }
