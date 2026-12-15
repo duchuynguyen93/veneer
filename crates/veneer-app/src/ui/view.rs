@@ -13,6 +13,7 @@ use super::mock_screen;
 use super::widgets::{ClickHandler, Segment, icon, overline, segmented, tip};
 use crate::app::VeneerApp;
 use crate::i18n::{Lang, tf};
+use crate::keys;
 use crate::theme;
 
 pub const TITLE_BAR_H: f32 = 44.0;
@@ -113,8 +114,10 @@ impl VeneerApp {
         } else {
             icon("sparkles", 16., fg).into_any_element()
         };
+        let differs = self.applied_differs();
         div()
             .id("apply")
+            .relative()
             .h(px(44.))
             .px(px(28.))
             .flex()
@@ -137,6 +140,63 @@ impl VeneerApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(label),
             )
+            // "Not applied yet": the selected preset (with its tweaks) is not what is in use.
+            .when(differs && !busy && !self.applied_flash, |d| {
+                d.child(
+                    div()
+                        .id("apply-dot")
+                        .absolute()
+                        .top(px(-4.))
+                        .right(px(-4.))
+                        .size(px(14.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(theme::color(theme::STAGE))
+                        .tooltip(tip(self.tr("ui.not_applied_tip")))
+                        .child(div().size(px(8.)).rounded_full().bg(theme::color(0xFFB020))),
+                )
+            })
+    }
+
+    /// "Will change N items" next to Apply; opens the list.
+    fn changes_link(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let planned = self.planned.as_ref()?;
+        let base = div()
+            .id("changes-link")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.));
+        if planned.is_empty() {
+            return Some(
+                base.child(icon("check", 13., theme::color(theme::TEXT_3)))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(theme::color(theme::TEXT_3))
+                            .child(self.tr("ui.changes.none")),
+                    ),
+            );
+        }
+        let accent = self.accent_now();
+        Some(
+            base.cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.open_changes(cx)))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(accent)
+                        .hover(|s| s.opacity(0.8))
+                        .child(tf(
+                            self.lang,
+                            "ui.changes.link",
+                            &[("n", &planned.len().to_string())],
+                        )),
+                )
+                .child(icon("chevron-right", 13., accent)),
+        )
     }
 
     fn preset_card(&self, ix: usize, cx: &mut Context<Self>) -> impl IntoElement {
@@ -181,6 +241,24 @@ impl VeneerApp {
                     })
                     .relative()
                     .child(thumb)
+                    .when(self.is_applied(&preset.id), |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(10.))
+                                .left(px(10.))
+                                .h(px(18.))
+                                .px(px(7.))
+                                .flex()
+                                .items_center()
+                                .rounded_full()
+                                .bg(ring)
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::on_color(preset.look.accent))
+                                .child(self.tr("ui.in_use")),
+                        )
+                    })
                     .when(imported, |d| {
                         d.child(
                             div()
@@ -348,6 +426,36 @@ impl VeneerApp {
                                         .child(summary),
                                 ),
                         )
+                        .when(report.undoable && self.can_undo(), |d| {
+                            d.child(
+                                div()
+                                    .id("undo-apply")
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .rounded(px(8.))
+                                    .bg(theme::color(theme::SURFACE_3))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::color(theme::BORDER_STRONG)))
+                                    .on_click(cx.listener(|this, _, _, cx| this.undo(cx)))
+                                    .child(icon("undo-2", 13., theme::color(theme::TEXT)))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(theme::color(theme::TEXT))
+                                            .child(self.tr("ui.undo")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(theme::color(theme::TEXT_3))
+                                            .child("Ctrl+Z"),
+                                    ),
+                            )
+                        })
                         .when(report.needs_restart, |d| {
                             d.child(
                                 div()
@@ -534,7 +642,16 @@ impl VeneerApp {
                                             .child(self.tagline(&preset)),
                                     ),
                             )
-                            .child(self.apply_button(preset.look.accent, cx)),
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(18.))
+                                    .children(self.changes_link(cx))
+                                    .child(self.apply_button(preset.look.accent, cx)),
+                            ),
                     )
                     .child(
                         div()
@@ -587,7 +704,7 @@ impl VeneerApp {
 }
 
 impl VeneerApp {
-    fn dialog_button(
+    pub(super) fn dialog_button(
         &self,
         id: &'static str,
         label: String,
@@ -711,7 +828,7 @@ impl VeneerApp {
     }
 
     /// Frame of the small confirmation dialogs: icon + title, body rows, right-aligned buttons.
-    fn dialog_frame(
+    pub(super) fn dialog_frame(
         &self,
         glyph: &str,
         glyph_color: Hsla,
@@ -775,7 +892,7 @@ impl VeneerApp {
             )
     }
 
-    fn dialog_text(&self, text: String, color: u32) -> AnyElement {
+    pub(super) fn dialog_text(&self, text: String, color: u32) -> AnyElement {
         div()
             .text_size(px(13.))
             .text_color(theme::color(color))
@@ -783,7 +900,7 @@ impl VeneerApp {
             .into_any_element()
     }
 
-    fn accent_now(&self) -> Hsla {
+    pub(super) fn accent_now(&self) -> Hsla {
         theme::ui_accent_color(self.effective(self.selected).look.accent)
     }
 
@@ -968,11 +1085,41 @@ impl VeneerApp {
 impl Render for VeneerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = theme::ui_accent_color(self.effective(self.selected).look.accent);
+        // Keys need a focused view under the root. A closed text field takes its focus with it.
+        if self.export_author.is_none() && !self.focus.contains_focused(window, cx) {
+            window.focus(&self.focus, cx);
+        }
         div()
             .relative()
             .size_full()
             .flex()
             .flex_col()
+            .key_context(if self.export_author.is_some() {
+                keys::MODAL_CONTEXT
+            } else {
+                keys::CONTEXT
+            })
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &keys::ApplyNow, _, cx| this.key_apply(cx)))
+            .on_action(cx.listener(|this, _: &keys::Dismiss, _, cx| this.dismiss(cx)))
+            .on_action(
+                cx.listener(|this, _: &keys::PrevPreset, window, cx| this.key_step(-1, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &keys::NextPreset, window, cx| this.key_step(1, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &keys::Undo, _, cx| this.key_undo(cx)))
+            .on_action(
+                cx.listener(|this, _: &keys::TabLook, _, cx| {
+                    this.key_tab(crate::app::Tab::Look, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &keys::TabTaskbar, _, cx| {
+                this.key_tab(crate::app::Tab::Taskbar, cx)
+            }))
+            .on_action(cx.listener(|this, _: &keys::TabSystem, _, cx| {
+                this.key_tab(crate::app::Tab::System, cx)
+            }))
             .font_family(theme::FONT)
             .bg(theme::color(theme::BG))
             .text_color(theme::color(theme::TEXT))
@@ -986,7 +1133,11 @@ impl Render for VeneerApp {
                     .child(self.render_stage(window, cx))
                     .child(self.render_inspector(cx)),
             )
+            .children(self.welcome_sheet(cx))
             .children(self.lost_dialog(cx))
+            .children(self.changes_sheet(cx))
+            .children(self.confirm_sheet(cx))
+            .children(self.crash_dialog(cx))
             .children(self.import_dialog(cx))
             .children(self.delete_dialog(cx))
             .children(self.export_dialog(cx))

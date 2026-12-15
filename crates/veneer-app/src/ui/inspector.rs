@@ -5,13 +5,13 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use veneer_core::{
-    Backdrop, BarAlign, BarEdge, BorderStyle, CaptionStyle, CornerStyle, CursorSpec, CursorStyle,
-    LockCategory, Preset, Rgb, SearchMode, SettingKey, SystemLook,
+    Backdrop, BarEdge, BorderStyle, CaptionStyle, CornerStyle, CursorSpec, CursorStyle,
+    LockCategory, Preset, Rgb, SearchMode, SettingKey, SystemLook, TaskbarAlign,
 };
 
 use std::sync::Arc;
 
-use super::widgets::{ClickHandler, Segment, card, hairline, icon, segmented, tip};
+use super::widgets::{ClickHandler, Segment, card, hairline, icon, overline, segmented, tip};
 use crate::app::{Knob, Tab, VeneerApp};
 use crate::theme;
 
@@ -427,10 +427,12 @@ impl VeneerApp {
         )
     }
 
-    fn edge_picker(&self, current: BarEdge, accent: Hsla, cx: &mut Context<Self>) -> Div {
+    /// Only the bottom edge is real: Windows 11 cannot move its taskbar. The other edges belong
+    /// to the Veneer Bar and are dimmed until it exists.
+    fn edge_picker(&self, accent: Hsla, cx: &mut Context<Self>) -> Div {
         let (w, h, hit) = (120.0, 72.0, 20.0);
         let line = |edge: BarEdge, id: &'static str, cx: &mut Context<Self>| {
-            let on = edge == current;
+            let on = edge == BarEdge::Bottom;
             let thick = if on { 6.0 } else { 4.0 };
             let vertical = edge.is_vertical();
             let mut hit_area = div()
@@ -439,8 +441,7 @@ impl VeneerApp {
                 .absolute()
                 .flex()
                 .items_center()
-                .justify_center()
-                .cursor_pointer();
+                .justify_center();
             hit_area = match edge {
                 BarEdge::Top => hit_area.top_0().left(px(hit)).right(px(hit)).h(px(hit)),
                 BarEdge::Bottom => hit_area.bottom_0().left(px(hit)).right(px(hit)).h(px(hit)),
@@ -457,14 +458,20 @@ impl VeneerApp {
             } else {
                 bar.h(px(thick)).w_full()
             };
-            if !on {
-                bar = bar.group_hover(id, |s| s.bg(theme::color(theme::TEXT_3)));
+            if on {
+                hit_area
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit_preset(true, cx, |p| p.shell.bar.edge = edge)
+                    }))
+                    .child(bar)
+            } else {
+                hit_area
+                    .cursor_default()
+                    .opacity(0.4)
+                    .tooltip(tip(self.tr("ui.soon_bar")))
+                    .child(bar)
             }
-            hit_area
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.edit_preset(true, cx, |p| p.shell.bar.edge = edge)
-                }))
-                .child(bar)
         };
         div()
             .relative()
@@ -476,6 +483,79 @@ impl VeneerApp {
             .child(line(BarEdge::Bottom, "edge-bottom", cx))
             .child(line(BarEdge::Left, "edge-left", cx))
             .child(line(BarEdge::Right, "edge-right", cx))
+    }
+
+    /// A card of controls that do nothing yet: folded by default, and when opened it is for
+    /// looking only (dimmed, and clicks stop at an overlay).
+    fn soon_card(
+        &self,
+        id: &'static str,
+        title_key: &str,
+        open: bool,
+        toggle: fn(&mut Self),
+        body: Vec<Div>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let header = div()
+            .id(id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                toggle(this);
+                cx.notify();
+            }))
+            .child(icon("lock", 13., theme::color(theme::TEXT_3)))
+            .child(overline(&self.tr(title_key)).flex_1().min_w_0().truncate())
+            .child(icon(
+                if open {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                14.,
+                theme::color(theme::TEXT_3),
+            ));
+        let mut c = div()
+            .w_full()
+            .p(px(16.))
+            .rounded(px(12.))
+            .bg(theme::color(theme::SURFACE_2))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(header);
+        if open {
+            c = c.child(
+                div()
+                    .relative()
+                    .mt(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .opacity(0.45)
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .children(body),
+                    )
+                    .child(
+                        div()
+                            .id((id, 1usize))
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .occlude()
+                            .tooltip(tip(self.tr("ui.soon_tip"))),
+                    ),
+            );
+        }
+        c
     }
 
     /// Other apps' windows: corners, border, title bar and backdrop, applied by the tray agent.
@@ -572,31 +652,41 @@ impl VeneerApp {
     fn tab_look(&self, p: &Preset, accent: Hsla, cx: &mut Context<Self>) -> Vec<Div> {
         vec![
             self.render_accent_card(p, cx),
-            card(&self.tr("card.shape"))
-                .child(self.slider_row(Knob::Radius, p))
-                .child(self.slider_row(Knob::Shadow, p)),
-            card(&self.tr("card.material"))
-                .child(self.slider_row(Knob::Blur, p))
-                .child(self.slider_row(Knob::Opacity, p))
-                .child(self.slider_row(Knob::Glow, p)),
-            self.note("ui.note_engine"),
             self.windows_card(p, accent, cx),
+            self.soon_card(
+                "soon-dock",
+                "card.soon_dock",
+                self.dock_soon_open,
+                |this| this.dock_soon_open = !this.dock_soon_open,
+                vec![
+                    self.slider_row(Knob::Radius, p),
+                    self.slider_row(Knob::Shadow, p),
+                    self.slider_row(Knob::Blur, p),
+                    self.slider_row(Knob::Opacity, p),
+                    self.slider_row(Knob::Glow, p),
+                ],
+                cx,
+            ),
+            self.note("ui.note_engine"),
         ]
     }
 
     fn tab_taskbar(&self, p: &Preset, accent: Hsla, cx: &mut Context<Self>) -> Vec<Div> {
         let bar = p.shell.bar;
-        let align = self.choice_row(
-            "bar-align",
-            &self.tr("choice.align"),
-            bar.align,
-            &[
-                (BarAlign::Start, "opt.start"),
-                (BarAlign::Center, "opt.center"),
-                (BarAlign::End, "opt.end"),
-            ],
-            cx,
-            |p, v| p.shell.bar.align = v,
+        let align = self.guard(
+            "g-align",
+            self.choice_row(
+                "bar-align",
+                &self.tr("choice.align"),
+                p.look.taskbar_align,
+                &[
+                    (TaskbarAlign::Left, "opt.left"),
+                    (TaskbarAlign::Center, "opt.center"),
+                ],
+                cx,
+                |p, v| p.look.taskbar_align = v,
+            ),
+            self.lock_reason(&[SettingKey::TaskbarAl], true, None),
         );
         let search = self.choice_row(
             "search",
@@ -620,40 +710,37 @@ impl VeneerApp {
                         .items_center()
                         .gap(px(16.))
                         .pb(px(8.))
-                        .child(self.edge_picker(bar.edge, accent, cx))
+                        .child(self.edge_picker(accent, cx))
                         .child(
                             div()
                                 .flex_1()
-                                .text_size(px(12.))
-                                .text_color(theme::color(theme::TEXT_2))
-                                .child(self.tr("ui.edge_hint")),
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(theme::color(theme::TEXT_2))
+                                        .child(self.tr("ui.edge_hint")),
+                                )
+                                .child(
+                                    div().flex().flex_row().child(
+                                        div()
+                                            .h(px(20.))
+                                            .px(px(8.))
+                                            .flex()
+                                            .items_center()
+                                            .rounded_full()
+                                            .bg(theme::color(theme::SURFACE_3))
+                                            .text_size(px(11.))
+                                            .text_color(theme::color(theme::TEXT_3))
+                                            .child(self.tr("ui.soon_bar")),
+                                    ),
+                                ),
                         ),
                 )
                 .child(align),
-            card(&self.tr("card.size"))
-                .child(self.slider_row(Knob::Thickness, p))
-                .child(self.slider_row(Knob::Length, p))
-                .child(self.slider_row(Knob::IconSize, p))
-                .child(self.slider_row(Knob::Margin, p)),
             card(&self.tr("card.behavior"))
-                .child(self.switch_row(
-                    "floating",
-                    &self.tr("sw.floating"),
-                    bar.floating,
-                    accent,
-                    cx,
-                    |p, v| p.shell.bar.floating = v,
-                ))
-                .child(hairline())
-                .child(self.switch_row(
-                    "veneer-bar",
-                    &self.tr("sw.veneer_bar"),
-                    bar.use_veneer_bar,
-                    accent,
-                    cx,
-                    |p, v| p.shell.bar.use_veneer_bar = v,
-                ))
-                .child(hairline())
                 .child(self.guard(
                     "g-autohide",
                     self.switch_row(
@@ -698,6 +785,37 @@ impl VeneerApp {
                     ),
                     self.lock_reason(&[SettingKey::TaskbarDa], true, None),
                 )),
+            self.soon_card(
+                "soon-bar",
+                "card.soon_bar",
+                self.bar_soon_open,
+                |this| this.bar_soon_open = !this.bar_soon_open,
+                vec![
+                    self.slider_row(Knob::Thickness, p),
+                    self.slider_row(Knob::Length, p),
+                    self.slider_row(Knob::IconSize, p),
+                    self.slider_row(Knob::Margin, p),
+                    hairline(),
+                    self.switch_row(
+                        "floating",
+                        &self.tr("sw.floating"),
+                        bar.floating,
+                        accent,
+                        cx,
+                        |p, v| p.shell.bar.floating = v,
+                    ),
+                    hairline(),
+                    self.switch_row(
+                        "veneer-bar",
+                        &self.tr("sw.veneer_bar"),
+                        bar.use_veneer_bar,
+                        accent,
+                        cx,
+                        |p, v| p.shell.bar.use_veneer_bar = v,
+                    ),
+                ],
+                cx,
+            ),
             self.note("ui.note_taskbar"),
         ]
     }
@@ -808,6 +926,33 @@ impl VeneerApp {
                     .child(icon("rotate-ccw", 14., theme::color(theme::TEXT_3)))
                     .child(self.tr("ui.reset_preset")),
             ),
+            card(&self.tr("card.diagnostics"))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::color(theme::TEXT_3))
+                        .child(self.tr("ui.diag_note")),
+                )
+                .child(
+                    div().pt(px(8.)).flex().flex_row().child(
+                        div()
+                            .id("copy-diagnostics")
+                            .h(px(32.))
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .rounded(px(8.))
+                            .bg(theme::color(theme::SURFACE_3))
+                            .cursor_pointer()
+                            .text_size(px(13.))
+                            .text_color(theme::color(theme::TEXT))
+                            .hover(|s| s.bg(theme::color(theme::BORDER_STRONG)))
+                            .on_click(cx.listener(|this, _, _, cx| this.copy_diagnostics(cx)))
+                            .child(icon("bug", 14., theme::color(theme::TEXT_3)))
+                            .child(self.tr("ui.diag_copy")),
+                    ),
+                ),
         ]
     }
 
@@ -1078,25 +1223,18 @@ impl VeneerApp {
             "restore",
             "rotate-ccw",
             restore_label,
-            Box::new(cx.listener(|this, _, _, cx| this.restore(cx))),
+            Box::new(cx.listener(|this, _, _, cx| this.ask_restore(cx))),
         );
         restore = restore.text_color(theme::color(restore_color));
         if !self.has_snapshot {
             restore = restore.tooltip(tip(self.tr("ui.restore_tip")));
         }
-        let mut windows = self.footer_button(
+        let windows = self.footer_button(
             "windows-default",
             "monitor",
-            if self.confirm_reset {
-                self.tr("ui.windows_default_confirm")
-            } else {
-                self.tr("ui.windows_default")
-            },
-            Box::new(cx.listener(|this, _, _, cx| this.reset_windows(cx))),
+            self.tr("ui.windows_default"),
+            Box::new(cx.listener(|this, _, _, cx| this.ask_reset(cx))),
         );
-        if self.confirm_reset {
-            windows = windows.border_color(theme::color(theme::DANGER));
-        }
 
         div()
             .w(px(INSPECTOR_W))

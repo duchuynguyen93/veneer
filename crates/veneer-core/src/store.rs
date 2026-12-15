@@ -371,7 +371,8 @@ impl Store {
     }
 
     /// Like [`Store::save_settings`], but `window_exclude` stays as it is on disk: the GUI does
-    /// not own that list (`veneer exclude` does), and its in-memory copy may be stale. When the
+    /// not own that list (`veneer exclude` does), and its in-memory copy may be stale. The same goes
+    /// for `applied` and `previous`. When the
     /// file cannot be read, `settings` is saved as it is.
     pub fn save_settings_keep_exclude(&self, settings: &Settings) -> Result<(), CoreError> {
         let mut merged = settings.clone();
@@ -380,6 +381,9 @@ impl Store {
             .and_then(|b| serde_json::from_slice::<Settings>(&b).ok());
         if let Some(disk) = on_disk {
             merged.window_exclude = disk.window_exclude;
+            // Written by jobs and the CLI (`record_applied`), never by the GUI's own edits.
+            merged.applied = disk.applied;
+            merged.previous = disk.previous;
         }
         self.save_settings(&merged)
     }

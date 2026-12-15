@@ -12,11 +12,12 @@ use gpui_kit::*;
 use veneer_core::packs::{self, PackError, PackMeta, PackWarning};
 use veneer_core::{
     ApplyItem, ApplyItemKind, ApplyOptions, ApplyReport, Backend, BackendWorker, BarEdge, BarSpec,
-    Capabilities, CoreError, CursorSpec, LockCategory, MockBackend, Outcome, Preset,
-    PresetOverride, Reason, Settings, Store, presets,
+    Capabilities, CoreError, CursorSpec, LockCategory, MockBackend, Outcome, PlannedChange, Preset,
+    PresetOverride, Reason, Settings, Store, presets, report_took_effect,
 };
 
 use crate::i18n::{Lang, t, tf};
+use crate::keys;
 use crate::pack_text;
 use crate::theme;
 
@@ -168,6 +169,15 @@ pub struct Report {
     pub title_name: Option<String>,
     pub items: Vec<ApplyItem>,
     pub needs_restart: bool,
+    /// An apply that "Undo" (button and Ctrl+Z) can take back.
+    pub undoable: bool,
+}
+
+/// What a confirmation dialog asks about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Confirm {
+    Restore,
+    Reset,
 }
 
 impl Report {
@@ -227,8 +237,8 @@ pub struct VeneerApp {
     pub applied_flash: bool,
     pub report: Option<Report>,
     report_epoch: u32,
-    pub confirm_reset: bool,
-    confirm_epoch: u32,
+    /// Restore / Reset waiting for a "yes".
+    pub confirm: Option<Confirm>,
     /// The record of the original look is gone: the dialog asks what to do.
     pub snapshot_lost: bool,
     /// What the backend reported at start-up; `None` until it answers.
@@ -243,6 +253,39 @@ pub struct VeneerApp {
     pub inspector_scroll: ScrollHandle,
     /// The horizontal preset strip; scrolled to the imported group after an import.
     pub strip_scroll: ScrollHandle,
+    /// Focus of the root view, so the key bindings have a context to live in.
+    pub focus: FocusHandle,
+    /// `settings.json` as last seen on disk; a change means another process applied something.
+    settings_mtime: Option<std::time::SystemTime>,
+    /// What applying the selected preset would change; `None` while it is being worked out.
+    pub planned: Option<Vec<PlannedChange>>,
+    plan_epoch: u32,
+    /// The "what will change" sheet is open.
+    pub changes_open: bool,
+    /// The one-page welcome is showing.
+    pub welcome: bool,
+    /// Text of `crash.txt` from the last run, while the dialog about it is open.
+    pub crash: Option<String>,
+    /// Folded cards of controls that do not do anything yet: Veneer Bar, dock and widgets.
+    pub bar_soon_open: bool,
+    pub dock_soon_open: bool,
+}
+
+/// Restore the original look; what was applied is forgotten once everything went back.
+pub fn restore_job(b: &mut dyn Backend, s: &Store) -> Result<ApplyReport, CoreError> {
+    let report = veneer_core::restore_original(b, s)?.unwrap_or_else(|| ApplyReport {
+        items: vec![ApplyItem {
+            item: ApplyItemKind::Restore,
+            outcome: Outcome::Skipped(Reason::new(Reason::NOTHING_TO_RESTORE)),
+        }],
+        needs_explorer_restart: false,
+    });
+    if !report.has_failures()
+        && let Err(e) = s.clear_applied()
+    {
+        log::warn!("cannot clear the applied preset: {e}");
+    }
+    Ok(report)
 }
 
 fn failure_report(title_key: &'static str, title_name: Option<String>, e: CoreError) -> Report {
@@ -254,6 +297,7 @@ fn failure_report(title_key: &'static str, title_name: Option<String>, e: CoreEr
             outcome: Outcome::Failed(Reason::error(e.to_string())),
         }],
         needs_restart: false,
+        undoable: false,
     }
 }
 
@@ -279,6 +323,9 @@ impl VeneerApp {
             store.clone(),
         ));
         let has_snapshot = store.original_snapshot().ok().flatten().is_some();
+        let welcome = !store.settings_exist() || !settings.welcomed;
+        let crash = crate::crash::pending(&store);
+        let settings_mtime = store.settings_mtime();
         let lang = settings
             .language
             .as_deref()
@@ -305,8 +352,7 @@ impl VeneerApp {
             applied_flash: false,
             report: None,
             report_epoch: 0,
-            confirm_reset: false,
-            confirm_epoch: 0,
+            confirm: None,
             snapshot_lost: false,
             caps: None,
             toast: None,
@@ -316,7 +362,18 @@ impl VeneerApp {
             tab: Tab::Look,
             inspector_scroll: ScrollHandle::new(),
             strip_scroll: ScrollHandle::new(),
+            focus: cx.focus_handle(),
+            settings_mtime,
+            planned: None,
+            plan_epoch: 0,
+            changes_open: false,
+            welcome,
+            crash,
+            bar_soon_open: false,
+            dock_soon_open: false,
         };
+        keys::bind(cx);
+        window.focus(&this.focus, cx);
         let initial = this.effective(selected);
         for knob in ALL_KNOBS {
             let state = cx.new(|_| knob.state(knob.get(&initial)));
@@ -334,6 +391,8 @@ impl VeneerApp {
             this.begin_import(path.clone(), cx);
         }
         this.watch_handoff(cx);
+        this.watch_settings(cx);
+        this.refresh_plan(cx);
         this.run_demo_script(window, cx);
         this
     }
@@ -400,9 +459,118 @@ impl VeneerApp {
     }
 
     fn save_settings(&self) {
-        // The exclude list belongs to `veneer exclude`; keep whatever is on disk.
+        // The exclude list belongs to `veneer exclude`, `applied`/`previous` to the jobs and the
+        // CLI; keep what is on disk for all three.
         if let Err(e) = self.store.save_settings_keep_exclude(&self.settings) {
             log::warn!("cannot save settings: {e}");
+        }
+    }
+
+    /// Takes `applied` and `previous` from disk (they are written by jobs and by the CLI, not by
+    /// this window).
+    fn sync_applied(&mut self) {
+        if let Ok(disk) = self.store.load_settings() {
+            self.settings.applied = disk.applied;
+            self.settings.previous = disk.previous;
+        }
+    }
+
+    /// Re-reads `applied` when `settings.json` changed under us (a CLI or agent apply).
+    fn watch_settings(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(300))
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    let now = this.store.settings_mtime();
+                    if now != this.settings_mtime {
+                        this.settings_mtime = now;
+                        let before = (
+                            this.settings.applied.clone(),
+                            this.settings.previous.clone(),
+                        );
+                        this.sync_applied();
+                        if before
+                            != (
+                                this.settings.applied.clone(),
+                                this.settings.previous.clone(),
+                            )
+                        {
+                            this.has_snapshot = this.store.snapshot_exists();
+                            this.refresh_plan(cx);
+                            cx.notify();
+                        }
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The selected preset differs from what was last applied (or nothing was applied yet).
+    pub fn applied_differs(&self) -> bool {
+        let p = self.effective(self.selected);
+        match &self.settings.applied {
+            Some(a) => a.preset.look != p.look || a.preset.windows != p.windows,
+            None => true,
+        }
+    }
+
+    /// Whether the preset with this id is the one in use.
+    pub fn is_applied(&self, id: &str) -> bool {
+        self.settings
+            .applied
+            .as_ref()
+            .is_some_and(|a| a.preset.id == id)
+    }
+
+    /// Whether the report sheet's "Undo" has something to go back to.
+    pub fn can_undo(&self) -> bool {
+        self.settings.previous.is_some() || self.has_snapshot
+    }
+
+    /// Works out, off the UI thread, what applying the selected preset would change. Waits a
+    /// moment first so a dragged slider does not queue a job per pixel.
+    pub fn refresh_plan(&mut self, cx: &mut Context<Self>) {
+        self.plan_epoch += 1;
+        let epoch = self.plan_epoch;
+        self.planned = None;
+        let preset = self.effective(self.selected);
+        let settings = self.settings.clone();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let current = this.update(cx, |this, _| this.plan_epoch == epoch);
+            if !matches!(current, Ok(true)) {
+                return;
+            }
+            let Ok(items) = backend
+                .call(move |b, s| veneer_core::plan_changes(b, s, &preset, &settings))
+                .await
+            else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.plan_epoch == epoch {
+                    this.planned = Some(items);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn open_changes(&mut self, cx: &mut Context<Self>) {
+        if self.planned.as_ref().is_some_and(|p| !p.is_empty()) {
+            self.changes_open = true;
+            cx.notify();
         }
     }
 
@@ -457,6 +625,7 @@ impl VeneerApp {
         self.settings.selected = Some(self.presets[ix].id.clone());
         self.save_settings();
         self.sync_controls(window, cx);
+        self.refresh_plan(cx);
     }
 
     /// Pushes the selected preset's values into the slider widgets and the theme accent.
@@ -499,6 +668,7 @@ impl VeneerApp {
         if persist {
             self.save_settings();
         }
+        self.refresh_plan(cx);
         cx.notify();
     }
 
@@ -507,6 +677,7 @@ impl VeneerApp {
         self.settings.presets.remove(&id);
         self.save_settings();
         self.sync_controls(window, cx);
+        self.refresh_plan(cx);
     }
 
     /// Runs `job` on the background executor against the shared backend and shows its report.
@@ -515,6 +686,7 @@ impl VeneerApp {
         busy: &'static str,
         title_key: &'static str,
         title_name: Option<String>,
+        undoable: bool,
         cx: &mut Context<Self>,
         job: impl FnOnce(&mut dyn Backend, &Store) -> Result<ApplyReport, CoreError> + Send + 'static,
     ) {
@@ -523,13 +695,20 @@ impl VeneerApp {
         }
         self.busy = Some(busy);
         self.report = None;
-        self.confirm_reset = false;
+        self.confirm = None;
         let backend = self.backend.clone();
         let store = self.store.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = backend
-                .call(move |b, s| job(b, s))
+                .call(move |b, s| {
+                    // One engine run at a time across the window, the CLI and the agent. The
+                    // guard lives on this (backend) thread, as a Windows mutex requires.
+                    let _lock =
+                        veneer_win::apply_lock::acquire(veneer_win::apply_lock::DEFAULT_WAIT)
+                            .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?;
+                    job(b, s)
+                })
                 .await
                 .unwrap_or_else(|_| {
                     Err(CoreError::Io(std::io::Error::other(
@@ -540,6 +719,8 @@ impl VeneerApp {
             let _ = this.update(cx, |this, cx| {
                 this.busy = None;
                 this.has_snapshot = has_snapshot;
+                this.sync_applied();
+                this.refresh_plan(cx);
                 if matches!(result, Err(CoreError::SnapshotLost)) {
                     // Not a failure: ask the user what to do (see `ui::lost`).
                     this.snapshot_lost = true;
@@ -552,6 +733,7 @@ impl VeneerApp {
                         title_name,
                         items: r.items,
                         needs_restart: r.needs_explorer_restart,
+                        undoable,
                     },
                     Err(e) => failure_report(title_key, title_name, e),
                 };
@@ -574,9 +756,13 @@ impl VeneerApp {
                 let epoch = this.report_epoch;
                 if clean {
                     this.flash_applied(cx);
-                    // Reports without failures close themselves.
+                    // Reports without failures close themselves; an apply stays longer so
+                    // there is time to undo it.
+                    let secs = if undoable { 12 } else { 8 };
                     cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(Duration::from_secs(8)).await;
+                        cx.background_executor()
+                            .timer(Duration::from_secs(secs))
+                            .await;
                         let _ = this.update(cx, |this, cx| {
                             if this.report_epoch == epoch {
                                 this.report = None;
@@ -893,13 +1079,20 @@ impl VeneerApp {
             "ui.applying",
             "ui.report.applied",
             Some(name),
+            true,
             cx,
             move |b, s| {
-                if force {
-                    veneer_core::apply_preset_force_new_snapshot(b, s, &preset, &opts)
+                let report = if force {
+                    veneer_core::apply_preset_force_new_snapshot(b, s, &preset, &opts)?
                 } else {
-                    veneer_core::apply_preset(b, s, &preset, &opts)
+                    veneer_core::apply_preset(b, s, &preset, &opts)?
+                };
+                if report_took_effect(&report)
+                    && let Err(e) = s.record_applied(&preset)
+                {
+                    log::warn!("cannot record the applied preset: {e}");
                 }
+                Ok(report)
             },
         );
     }
@@ -943,12 +1136,14 @@ impl VeneerApp {
             self.settings.locked.remove(&cat);
         }
         self.save_settings();
+        self.refresh_plan(cx);
         cx.notify();
     }
 
     pub fn set_replace_slideshow(&mut self, on: bool, cx: &mut Context<Self>) {
         self.settings.replace_slideshow = on;
         self.save_settings();
+        self.refresh_plan(cx);
         cx.notify();
     }
 
@@ -960,8 +1155,7 @@ impl VeneerApp {
     /// "Reset to Windows default" from the lost-snapshot dialog (the dialog was the confirmation).
     pub fn reset_from_lost(&mut self, cx: &mut Context<Self>) {
         self.snapshot_lost = false;
-        self.confirm_reset = true;
-        self.reset_windows(cx);
+        self.start_reset(cx);
     }
 
     fn show_toast(&mut self, key: &'static str, cx: &mut Context<Self>) {
@@ -983,29 +1177,55 @@ impl VeneerApp {
         cx.notify();
     }
 
-    /// Puts app version, backend facts, settings, the last report and the log tail on the
-    /// clipboard.
+    /// Puts app version, Windows build, what is applied, the agent and window-style state and
+    /// the log tail on the clipboard. The author name and the saved tweaks are left out.
     pub fn copy_diagnostics(&mut self, cx: &mut Context<Self>) {
         let backend = self.backend.clone();
         let store = self.store.clone();
         let last_report = self.last_report.clone();
+        let applied = self.settings.applied.as_ref().map_or_else(
+            || "none".to_string(),
+            |a| format!("{} (at {})", a.preset.id, a.at),
+        );
+        let excludes = self.settings.window_exclude.len();
+        let locked: Vec<String> = self
+            .settings
+            .locked
+            .iter()
+            .map(|c| format!("{c:?}"))
+            .collect();
         cx.spawn(async move |this, cx| {
             let facts = backend
-                .call(|b, _| (b.name(), b.capabilities(), b.monitors(), b.marker()))
+                .call(|b, _| (b.name(), b.capabilities(), b.monitors().len(), b.marker()))
                 .await
                 .ok();
             let mut out = format!("Veneer {}\n", env!("CARGO_PKG_VERSION"));
             match facts {
                 Some((name, caps, monitors, marker)) => {
-                    out += &format!("backend: {name}\ncapabilities: {caps:#?}\nmonitors: {monitors:#?}\nmarker: {marker}\n");
+                    out += &format!(
+                        "backend: {name}\nWindows build: {}.{} ({})\nhigh contrast: {}\nprotected keys: {:?}\nmonitors: {monitors}\nmarker: {marker}\n",
+                        caps.build, caps.ubr, caps.display_version, caps.high_contrast, caps.protected
+                    );
                 }
                 None => out += "backend: not answering\n",
             }
+            #[cfg(windows)]
+            let agent = veneer_win::agent::find_agent().is_some().to_string();
+            #[cfg(not(windows))]
+            let agent = "n/a".to_string();
+            let style = match store.load_window_style() {
+                Some(c) => format!("enabled: {}, {:?}", c.enabled, c.style),
+                None => "none".to_string(),
+            };
             out += &format!(
-                "snapshot exists: {}\n\n-- settings.json --\n{}\n\n-- last report --\n{}\n\n-- log (last 200 lines) --\n{}\n",
+                "applied preset: {applied}\nagent running: {agent}\nwindow style config: {style}\nwindow excludes: {excludes}\nkeep mine: {locked:?}\nsnapshot exists: {}\n",
                 store.snapshot_exists(),
-                std::fs::read_to_string(store.dir.join("settings.json")).unwrap_or_default(),
-                last_report,
+            );
+            if let Some(crash) = crate::crash::pending(&store) {
+                out += &format!("\n-- last crash --\n{crash}\n");
+            }
+            out += &format!(
+                "\n-- last report --\n{last_report}\n\n-- log (last 200 lines) --\n{}\n",
                 crate::logging::tail(&store, 200),
             );
             let _ = this.update(cx, |this, cx| {
@@ -1014,6 +1234,94 @@ impl VeneerApp {
             });
         })
         .detach();
+    }
+
+    // ---- welcome, crash note, keyboard ------------------------------------------------------
+
+    /// "Get started": the welcome is not shown again.
+    pub fn finish_welcome(&mut self, cx: &mut Context<Self>) {
+        self.welcome = false;
+        self.settings.welcomed = true;
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// "Close" on the crash note: forget it.
+    pub fn close_crash(&mut self, cx: &mut Context<Self>) {
+        crate::crash::clear(&self.store);
+        self.crash = None;
+        cx.notify();
+    }
+
+    /// Some dialog or sheet covers the window, so keys must not reach the stage.
+    pub fn modal_open(&self) -> bool {
+        self.confirm.is_some()
+            || self.message.is_some()
+            || self.export_author.is_some()
+            || self.pending_import.is_some()
+            || self.confirm_delete.is_some()
+            || self.changes_open
+            || self.welcome
+            || self.crash.is_some()
+            || self.snapshot_lost
+    }
+
+    /// Escape: closes the topmost dialog, sheet or report.
+    pub fn dismiss(&mut self, cx: &mut Context<Self>) {
+        if self.confirm.is_some() {
+            self.confirm = None;
+        } else if self.message.is_some() {
+            self.message = None;
+        } else if self.export_author.is_some() {
+            self.export_author = None;
+        } else if self.pending_import.is_some() {
+            self.pending_import = None;
+        } else if self.confirm_delete.is_some() {
+            self.confirm_delete = None;
+        } else if self.changes_open {
+            self.changes_open = false;
+        } else if self.crash.is_some() {
+            return self.close_crash(cx);
+        } else if self.welcome {
+            return self.finish_welcome(cx);
+        } else if self.snapshot_lost {
+            self.snapshot_lost = false;
+        } else if self.report.is_some() {
+            return self.close_report(cx);
+        }
+        cx.notify();
+    }
+
+    /// Enter.
+    pub fn key_apply(&mut self, cx: &mut Context<Self>) {
+        if !self.modal_open() {
+            self.apply(cx);
+        }
+    }
+
+    /// Up and down on the preset rail.
+    pub fn key_step(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
+        let next = self.selected.saturating_add_signed(delta);
+        if next < self.presets.len() && next != self.selected {
+            self.select(next, window, cx);
+        }
+    }
+
+    /// Ctrl+Z: undo, while the report of an apply is still on screen.
+    pub fn key_undo(&mut self, cx: &mut Context<Self>) {
+        if !self.modal_open() && self.report.as_ref().is_some_and(|r| r.undoable) && self.can_undo()
+        {
+            self.undo(cx);
+        }
+    }
+
+    pub fn key_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if !self.modal_open() {
+            self.set_tab(tab, cx);
+        }
     }
 
     fn apply_options(&self) -> ApplyOptions {
@@ -1025,44 +1333,98 @@ impl VeneerApp {
         crate::cli::options(&settings)
     }
 
-    pub fn restore(&mut self, cx: &mut Context<Self>) {
+    /// "Restore original" asks first.
+    pub fn ask_restore(&mut self, cx: &mut Context<Self>) {
+        if self.has_snapshot && self.busy.is_none() {
+            self.confirm = Some(Confirm::Restore);
+            cx.notify();
+        }
+    }
+
+    /// "Windows default" asks first.
+    pub fn ask_reset(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_none() {
+            self.confirm = Some(Confirm::Reset);
+            cx.notify();
+        }
+    }
+
+    pub fn cancel_confirm(&mut self, cx: &mut Context<Self>) {
+        self.confirm = None;
+        cx.notify();
+    }
+
+    pub fn confirm_now(&mut self, cx: &mut Context<Self>) {
+        match self.confirm.take() {
+            Some(Confirm::Restore) => self.start_restore(cx),
+            Some(Confirm::Reset) => self.start_reset(cx),
+            None => {}
+        }
+    }
+
+    fn start_restore(&mut self, cx: &mut Context<Self>) {
         if !self.has_snapshot {
             return;
         }
-        self.run_job("ui.restoring", "ui.report.restored", None, cx, |b, s| {
-            Ok(
-                veneer_core::restore_original(b, s)?.unwrap_or_else(|| ApplyReport {
-                    items: vec![ApplyItem {
-                        item: ApplyItemKind::Restore,
-                        outcome: Outcome::Skipped(Reason::new(Reason::NOTHING_TO_RESTORE)),
-                    }],
-                    needs_explorer_restart: false,
-                }),
-            )
-        });
+        self.run_job(
+            "ui.restoring",
+            "ui.report.restored",
+            None,
+            false,
+            cx,
+            restore_job,
+        );
     }
 
-    pub fn reset_windows(&mut self, cx: &mut Context<Self>) {
-        if !self.confirm_reset {
-            self.confirm_reset = true;
-            self.confirm_epoch += 1;
-            let epoch = self.confirm_epoch;
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(4)).await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.confirm_epoch == epoch && this.confirm_reset {
-                        this.confirm_reset = false;
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-            cx.notify();
+    fn start_reset(&mut self, cx: &mut Context<Self>) {
+        self.run_job(
+            "ui.resetting",
+            "ui.report.reset",
+            None,
+            false,
+            cx,
+            |b, s| {
+                let report = veneer_core::reset_to_windows_default(b, s)?;
+                if !report.has_failures()
+                    && let Err(e) = s.clear_applied()
+                {
+                    log::warn!("cannot clear the applied preset: {e}");
+                }
+                Ok(report)
+            },
+        );
+    }
+
+    /// Takes the last apply back: re-applies what was applied before it, or, when there was
+    /// nothing before, restores the original look. Needs no confirmation: it is the undo.
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
             return;
         }
-        self.run_job("ui.resetting", "ui.report.reset", None, cx, |b, s| {
-            veneer_core::reset_to_windows_default(b, s)
-        });
+        let opts = self.apply_options();
+        match self.settings.previous.clone() {
+            Some(prev) => {
+                let name = prev.preset.name.clone();
+                self.run_job(
+                    "ui.undoing",
+                    "ui.report.undone",
+                    Some(name),
+                    false,
+                    cx,
+                    move |b, s| {
+                        let report = veneer_core::apply_preset(b, s, &prev.preset, &opts)?;
+                        if report_took_effect(&report)
+                            && let Err(e) = s.record_undone()
+                        {
+                            log::warn!("cannot record the undo: {e}");
+                        }
+                        Ok(report)
+                    },
+                );
+            }
+            None if self.has_snapshot => self.start_restore(cx),
+            None => {}
+        }
     }
 
     pub fn restart_explorer(&mut self, cx: &mut Context<Self>) {
@@ -1093,7 +1455,7 @@ impl VeneerApp {
         .detach();
     }
 
-    /// Debug builds only: `VENEER_DEMO="select:5,tab:taskbar,edge:left,apply,lang:vi"` replays UI
+    /// Debug builds only: `VENEER_DEMO="select:5,tab:taskbar,apply,lang:vi"` replays UI
     /// actions one per 1.5 s, so the window can be screenshotted in each state without GUI
     /// automation.
     fn run_demo_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1206,8 +1568,44 @@ impl VeneerApp {
                         "pack-delete" => this.ask_delete(this.selected, cx),
                         "pack-export" => this.open_export(window, cx),
                         "diag" => this.copy_diagnostics(cx),
-                        "restore" => this.restore(cx),
-                        "reset" => this.reset_windows(cx),
+                        "restore" => this.ask_restore(cx),
+                        "reset" => this.ask_reset(cx),
+                        "confirm-restore" => {
+                            this.confirm = Some(Confirm::Restore);
+                            cx.notify();
+                        }
+                        "confirm-reset" => {
+                            this.confirm = Some(Confirm::Reset);
+                            cx.notify();
+                        }
+                        "yes" => this.confirm_now(cx),
+                        "changes" => this.open_changes(cx),
+                        "welcome" => {
+                            this.welcome = true;
+                            cx.notify();
+                        }
+                        "crash" => {
+                            this.crash = Some(
+                                "Veneer 0.1.0 panicked on thread \"main\"\nmessage: index out of bounds: the len is 3 but the index is 7\nlocation: crates/veneer-app/src/app.rs:123:9\n"
+                                    .to_string(),
+                            );
+                            cx.notify();
+                        }
+                        "soon" => {
+                            match arg {
+                                "bar" => this.bar_soon_open = true,
+                                _ => this.dock_soon_open = true,
+                            }
+                            cx.notify();
+                        }
+                        "undo" => this.undo(cx),
+                        "close" => this.dismiss(cx),
+                        // Key presses, through the same handlers the bindings call.
+                        "key-enter" => this.key_apply(cx),
+                        "key-down" => this.key_step(1, window, cx),
+                        "key-up" => this.key_step(-1, window, cx),
+                        "key-undo" => this.key_undo(cx),
+                        "key-esc" => this.dismiss(cx),
                         _ => {}
                     }
                 });

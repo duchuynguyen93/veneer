@@ -4,6 +4,7 @@
 
 #[cfg(windows)]
 pub mod agent;
+pub mod apply_lock;
 #[cfg(windows)]
 pub mod backend;
 #[cfg(windows)]

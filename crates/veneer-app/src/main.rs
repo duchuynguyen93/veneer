@@ -6,7 +6,9 @@
 mod app;
 mod assets;
 mod cli;
+mod crash;
 mod i18n;
+mod keys;
 mod logging;
 mod pack_text;
 mod theme;
@@ -70,6 +72,7 @@ fn main() {
     if let Ok(exe) = std::env::current_exe() {
         veneer_win::agent::ensure_running(&exe, &store);
     }
+    crash::install(&store);
 
     gpui_kit::application()
         .with_assets(assets::Assets)
