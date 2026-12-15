@@ -13,6 +13,7 @@ use crate::model::{
     Backdrop, BarAlign, BarEdge, BorderStyle, CaptionStyle, CornerStyle, CursorSpec, Preset, Rgb,
     SearchMode, TaskbarAlign, ThemeMode,
 };
+use crate::schedule::Schedule;
 use crate::snapshot::{LockCategory, SCHEMA_VERSION, Snapshot};
 use crate::wallpaper::WallpaperSpec;
 use crate::window_style::WindowStyleConfig;
@@ -43,6 +44,9 @@ pub struct Settings {
     pub author: String,
     /// Executables whose windows the agent never restyles (file names).
     pub window_exclude: Vec<String>,
+    /// Light/dark preset switching by time of day, done by the agent.
+    #[serde(default)]
+    pub schedule: Option<Schedule>,
     /// The full preset (tweaks included) that the last successful apply wrote.
     pub applied: Option<AppliedRecord>,
     /// What `applied` replaced, for "Undo".
@@ -69,6 +73,7 @@ impl Default for Settings {
             replace_slideshow: false,
             author: String::new(),
             window_exclude: Vec::new(),
+            schedule: None,
             applied: None,
             previous: None,
             welcomed: false,
@@ -400,6 +405,35 @@ impl Store {
         self.save_settings(&s)
     }
 
+    /// Edits the "apps to leave alone" list the way `veneer exclude` does: a read-modify-write
+    /// of `settings.json` (never the GUI's in-memory copy, see [`Store::save_settings_keep_exclude`]),
+    /// then the same list into `window-style.json`, which is where the agent reads it. Returns
+    /// the list as saved. The caller tells a running agent to reload.
+    pub fn update_window_exclude(
+        &self,
+        f: impl FnOnce(&mut Vec<String>),
+    ) -> Result<Vec<String>, CoreError> {
+        let mut list = Vec::new();
+        self.update_settings(|s| {
+            f(&mut s.window_exclude);
+            list = s.window_exclude.clone();
+        })?;
+        if let Some(mut cfg) = self.load_window_style() {
+            cfg.exclude = list.clone();
+            self.save_window_style(&cfg)?;
+        }
+        Ok(list)
+    }
+
+    /// Whether the tray agent has a job: other apps' windows to style, or a light/dark schedule
+    /// to keep. The one rule behind the agent's Run entry, its start and its self-exit.
+    pub fn agent_wanted(&self) -> bool {
+        self.load_window_style().is_some_and(|c| c.enabled)
+            || self
+                .load_settings()
+                .is_ok_and(|s| s.schedule.is_some_and(|sch| sch.enabled))
+    }
+
     /// Modification time of `settings.json`; `None` when it does not exist.
     pub fn settings_mtime(&self) -> Option<std::time::SystemTime> {
         fs::metadata(self.dir.join(SETTINGS_FILE))
@@ -476,6 +510,88 @@ mod tests {
         assert_eq!(s.applied, None);
         assert_eq!(s.previous, None);
         assert!(!s.welcomed);
+    }
+
+    #[test]
+    fn schedule_round_trips_and_is_optional() {
+        let (_tmp, store) = store();
+        assert_eq!(store.load_settings().unwrap().schedule, None);
+        let schedule = Schedule {
+            enabled: true,
+            light: "paper".into(),
+            dark: "nordic".into(),
+            light_at: "06:30".into(),
+            dark_at: "21:00".into(),
+        };
+        store
+            .update_settings(|s| s.schedule = Some(schedule.clone()))
+            .unwrap();
+        assert_eq!(store.load_settings().unwrap().schedule, Some(schedule));
+        // A file with a partial schedule still loads, with the missing fields defaulted.
+        fs::write(
+            store.dir.join(SETTINGS_FILE),
+            br#"{"schedule":{"enabled":true,"light":"paper"}}"#,
+        )
+        .unwrap();
+        let s = store.load_settings().unwrap().schedule.unwrap();
+        assert!(s.enabled && s.light == "paper" && s.dark.is_empty());
+        assert_eq!(s.light_at, "07:00");
+    }
+
+    #[test]
+    fn exclude_edits_reach_both_files_and_keep_the_rest() {
+        let (_tmp, store) = store();
+        store
+            .update_settings(|s| s.schedule = Some(Schedule::default()))
+            .unwrap();
+        store
+            .save_window_style(&WindowStyleConfig {
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let list = store
+            .update_window_exclude(|l| l.push("game.exe".into()))
+            .unwrap();
+        assert_eq!(list, ["game.exe"]);
+        let cfg = store.load_window_style().unwrap();
+        assert_eq!(cfg.exclude, ["game.exe"]);
+        assert!(cfg.enabled);
+        let s = store.load_settings().unwrap();
+        assert_eq!(s.window_exclude, ["game.exe"]);
+        assert!(s.schedule.is_some());
+        // Without a window-style file (styling never on) only the settings change.
+        let (_tmp2, bare) = self::store();
+        bare.update_window_exclude(|l| l.push("a.exe".into()))
+            .unwrap();
+        assert_eq!(bare.load_settings().unwrap().window_exclude, ["a.exe"]);
+        assert!(bare.load_window_style().is_none());
+    }
+
+    #[test]
+    fn the_agent_is_wanted_by_styling_or_by_the_schedule() {
+        let (_tmp, store) = store();
+        assert!(!store.agent_wanted());
+        let on = |enabled| Schedule {
+            enabled,
+            ..Schedule::default()
+        };
+        store
+            .update_settings(|s| s.schedule = Some(on(false)))
+            .unwrap();
+        assert!(!store.agent_wanted(), "a schedule that is off");
+        store
+            .update_settings(|s| s.schedule = Some(on(true)))
+            .unwrap();
+        assert!(store.agent_wanted(), "the schedule alone");
+        store.update_settings(|s| s.schedule = None).unwrap();
+        store
+            .save_window_style(&WindowStyleConfig {
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(store.agent_wanted(), "styling alone");
     }
 
     #[test]

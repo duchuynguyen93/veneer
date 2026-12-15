@@ -10,6 +10,7 @@ pub mod model;
 pub mod packs;
 pub mod palette;
 pub mod presets;
+pub mod schedule;
 pub mod snapshot;
 pub mod store;
 pub mod wallpaper;
@@ -35,6 +36,7 @@ pub use model::{
     CursorStyle, Preset, Rgb, SearchMode, ShellSpec, SystemLook, TaskbarAlign, ThemeMode, Tweaks,
     WidgetKind, WindowStyle,
 };
+pub use schedule::{LocalTime, Schedule, Slot};
 pub use snapshot::{
     Captured, LockCategory, RestoreTarget, SettingKey, SettingValue, SlideshowOriginal, Snapshot,
     WallpaperKind, WallpaperOriginal,

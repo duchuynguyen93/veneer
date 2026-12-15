@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use veneer_core::window_style::{
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
 };
-use veneer_core::{Backdrop, CornerStyle, Store, WindowStyle, WindowStyleConfig};
+use veneer_core::{Backdrop, CornerStyle, Schedule, Store, WindowStyle, WindowStyleConfig};
 use veneer_win::agent::{find_agent, post_reload};
 use veneer_win::host_window::HostWindow;
 use veneer_win::window_style::{get_attribute, set_attribute};
@@ -251,7 +251,7 @@ fn agent_restores_the_windows_own_values() {
 }
 
 #[test]
-fn agent_exits_by_itself_when_styling_is_off() {
+fn agent_exits_by_itself_when_nothing_is_wanted() {
     if !enabled() {
         eprintln!("skipped: set VENEER_SYSTEM_TESTS=1 to run");
         return;
@@ -273,5 +273,111 @@ fn agent_exits_by_itself_when_styling_is_off() {
             .flatten()
             .is_some()),
         "the agent stayed up without a config"
+    );
+
+    // Styling and the schedule both switched off, as the window leaves them: same.
+    let store = Store::new(tmp.path());
+    store
+        .save_window_style(&WindowStyleConfig::default())
+        .unwrap();
+    store
+        .update_settings(|s| {
+            s.schedule = Some(Schedule {
+                enabled: false,
+                ..Schedule::default()
+            })
+        })
+        .unwrap();
+    let mut agent = Guard(
+        veneer(tmp.path())
+            .arg("agent")
+            .spawn()
+            .expect("start agent"),
+    );
+    assert!(
+        until(Duration::from_secs(10), || agent
+            .0
+            .try_wait()
+            .ok()
+            .flatten()
+            .is_some()),
+        "the agent stayed up with styling and the schedule both off"
+    );
+}
+
+/// The schedule alone keeps the agent alive, leaves windows unstyled, and the agent goes away
+/// when the schedule is switched off (a reload).
+#[test]
+fn agent_stays_for_the_schedule_alone_and_leaves_when_it_is_off() {
+    if !enabled() {
+        eprintln!("skipped: set VENEER_SYSTEM_TESTS=1 to run");
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::new(tmp.path());
+    // The same preset for both slots, and it is the applied one: whatever the clock says, the
+    // start-up check finds nothing to apply (no `apply` runs on the machine of the test).
+    let paper = veneer_core::presets::builtin()
+        .into_iter()
+        .find(|p| p.id == "paper")
+        .expect("built-in paper preset");
+    store.record_applied(&paper).unwrap();
+    let schedule = |enabled| Schedule {
+        enabled,
+        light: "paper".into(),
+        dark: "paper".into(),
+        ..Schedule::default()
+    };
+    store
+        .update_settings(|s| s.schedule = Some(schedule(true)))
+        .unwrap();
+    assert!(store.agent_wanted());
+    assert!(
+        store.load_window_style().is_none_or(|c| !c.enabled),
+        "styling must be off for this test"
+    );
+    assert!(find_agent().is_none(), "an agent is already running");
+
+    let host = HostWindow::new();
+    let mut agent = Guard(
+        veneer(tmp.path())
+            .arg("agent")
+            .spawn()
+            .expect("start agent"),
+    );
+    let log = || std::fs::read_to_string(store.log_path()).unwrap_or_default();
+    assert!(
+        until(Duration::from_secs(10), || find_agent().is_some()),
+        "the agent window never appeared; log:\n{}",
+        log()
+    );
+    // It must still be up after the time a styling-less agent would have left in.
+    assert!(
+        !until(Duration::from_secs(3), || agent
+            .0
+            .try_wait()
+            .ok()
+            .flatten()
+            .is_some()),
+        "the agent left although the schedule is on; log:\n{}",
+        log()
+    );
+    assert!(find_agent().is_some());
+    assert_eq!(corner(&host), Some(0), "the schedule alone styled a window");
+
+    store
+        .update_settings(|s| s.schedule = Some(schedule(false)))
+        .unwrap();
+    assert!(post_reload(), "no agent to reload");
+    assert!(
+        until(Duration::from_secs(10), || agent
+            .0
+            .try_wait()
+            .ok()
+            .flatten()
+            .is_some()),
+        "the agent stayed after the schedule was switched off; log:\n{}",
+        log()
     );
 }
