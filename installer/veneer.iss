@@ -22,9 +22,12 @@ SolidCompression=yes
 WizardStyle=modern
 ; Registers the .veneer extension below; Explorer must be told.
 ChangesAssociations=yes
-; The window and the tray agent keep veneer.exe open: Setup asks the user to close them (the
-; names are the mutexes of `veneer-win::single_instance` and `veneer-win::agent`).
-AppMutex=Local\Veneer.Agent,Local\Veneer.App
+; The window keeps veneer.exe open: Setup asks the user to close it (the name is the mutex of
+; `veneer-win::single_instance`). The tray agent's mutex (`Local\Veneer.Agent`) is NOT listed:
+; Setup and Uninstall check AppMutex at start-up, which for Setup is before PrepareToInstall
+; could stop the agent (InitializeSetup runs first, then the check, in Setup.MainFunc), so
+; listing it would nag on every upgrade. The [Code] below stops the agent by itself instead.
+AppMutex=Local\Veneer.App
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -53,16 +56,53 @@ Name: "{autodesktop}\Veneer"; Filename: "{app}\veneer.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\veneer.exe"; Description: "{cm:LaunchProgram,Veneer}"; Flags: nowait postinstall skipifsilent
-
-; Uninstall: put every restyled window back (the agent resets them and exits), then forget the
-; auto-start entry the app wrote at run time (it is not an [Registry] entry of ours, so the
-; installer cannot remove it by itself).
-[UninstallRun]
-Filename: "{app}\veneer.exe"; Parameters: "agent --shutdown"; Flags: runhidden; RunOnceId: "StopVeneerAgent"
+; An upgrade stopped the agent (PrepareToInstall); bring it back when styling was on, which is
+; what the Run entry the app writes means. Not a postinstall entry: it runs in silent installs too.
+Filename: "{app}\veneer.exe"; Parameters: "agent"; Flags: nowait runasoriginaluser; Check: AgentWasAutostarted
 
 [Code]
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+
+function AgentWasAutostarted: Boolean;
+begin
+  Result := RegValueExists(HKEY_CURRENT_USER, RunKey, 'Veneer');
+end;
+
+// Runs {app}\veneer.exe with Params and waits; False when it is not installed or did not start.
+function RunVeneer(const Params: String): Boolean;
+var
+  Exe: String;
+  Code: Integer;
+begin
+  Exe := ExpandConstant('{app}\veneer.exe');
+  Result := FileExists(Exe) and Exec(Exe, Params, '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+// Upgrade: the agent holds veneer.exe open and has styled windows; it resets them and exits.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  RunVeneer('agent --shutdown');
+  Result := '';
+end;
+
+// Uninstall. Inno calls this before it checks AppMutex (Setup.Uninstall.pas), so the agent is
+// gone by then. A silent uninstall never restores the theme: that is the caller's decision.
+function InitializeUninstall: Boolean;
+begin
+  RunVeneer('agent --shutdown');
+  if not UninstallSilent then
+  begin
+    if MsgBox('Restore the original look before uninstalling?', mbConfirmation, MB_YESNO) = IDYES then
+      RunVeneer('restore');
+  end;
+  Result := True;
+end;
+
+// Forget the auto-start entry the app wrote at run time (it is not an [Registry] entry of ours,
+// so the installer cannot remove it by itself).
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
-    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Veneer');
+    RegDeleteValue(HKEY_CURRENT_USER, RunKey, 'Veneer');
 end;

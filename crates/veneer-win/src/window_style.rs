@@ -4,7 +4,10 @@
 use std::ffi::c_void;
 
 use veneer_core::WindowInfo;
-use veneer_core::window_style::{DwmValues, exe_key};
+use veneer_core::window_style::{
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DwmValues, Prior, exe_key, may_have_title_bar,
+};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWMWINDOWATTRIBUTE, DwmGetWindowAttribute, DwmSetWindowAttribute,
@@ -16,8 +19,9 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_PARENT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetDesktopWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, IsZoomed,
+    EnumWindows, GA_PARENT, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
+    GetDesktopWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
+    IsWindowVisible, IsZoomed,
 };
 use windows::core::{BOOL, HRESULT, PWSTR};
 
@@ -58,6 +62,37 @@ pub fn apply_values(hwnd: HWND, values: &DwmValues) -> Vec<(u32, HRESULT)> {
         .collect()
 }
 
+/// What `hwnd` carries now, for the attributes Windows lets us read. Called once per window,
+/// right before the first write.
+pub fn read_prior(hwnd: HWND) -> Prior {
+    Prior {
+        dark: get_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE).ok(),
+        corner: get_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE).ok(),
+        backdrop: get_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE).ok(),
+    }
+}
+
+/// Whether `hwnd` is worth asking the process about: a visible, real top-level window with a
+/// title bar. Reads two window longs and one ancestor; every window the hook sees pays this, so
+/// it stays cheap. Anything it refuses `should_style` refuses too.
+pub fn may_be_styled(hwnd: HWND) -> bool {
+    // SAFETY: plain FFI on a window handle; every call tolerates a handle that has gone.
+    unsafe {
+        GetAncestor(hwnd, GA_ROOT) == hwnd
+            && IsWindowVisible(hwnd).as_bool()
+            && may_have_title_bar(
+                GetWindowLongPtrW(hwnd, GWL_STYLE) as u32,
+                GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
+            )
+    }
+}
+
+/// Whether `hwnd` still names a window.
+pub fn is_window(hwnd: HWND) -> bool {
+    // SAFETY: `IsWindow` accepts any handle value.
+    unsafe { IsWindow(Some(hwnd)) }.as_bool()
+}
+
 /// File name of the executable of process `pid`; empty when Windows will not tell (protected or
 /// elevated processes).
 pub fn exe_name_of(pid: u32) -> String {
@@ -85,6 +120,15 @@ pub fn exe_name_of(pid: u32) -> String {
 
 /// Everything `should_style` needs to know about `hwnd`.
 pub fn window_info(hwnd: HWND, own_pid: u32) -> WindowInfo {
+    window_info_with(hwnd, own_pid, exe_name_of)
+}
+
+/// [`window_info`] with the executable lookup supplied (the agent caches it per process).
+pub fn window_info_with(
+    hwnd: HWND,
+    own_pid: u32,
+    mut exe_of: impl FnMut(u32) -> String,
+) -> WindowInfo {
     // SAFETY: plain FFI on a window handle; every call tolerates a handle that has gone.
     unsafe {
         let mut class = [0u16; 256];
@@ -116,7 +160,7 @@ pub fn window_info(hwnd: HWND, own_pid: u32) -> WindowInfo {
             exe_name: if pid == own_pid {
                 String::new()
             } else {
-                exe_name_of(pid)
+                exe_of(pid)
             },
             style: GetWindowLongPtrW(hwnd, GWL_STYLE) as u32,
             ex_style: GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,

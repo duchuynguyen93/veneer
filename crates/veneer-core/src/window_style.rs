@@ -34,6 +34,8 @@ const BACKDROP_TABBED: u32 = 4;
 
 /// `WS_CAPTION` (`WS_BORDER | WS_DLGFRAME`): a real title bar.
 pub const WS_CAPTION: u32 = 0x00C0_0000;
+/// `WS_CHILD`.
+pub const WS_CHILD: u32 = 0x4000_0000;
 /// `WS_EX_TOOLWINDOW`.
 pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 
@@ -171,6 +173,51 @@ impl DwmValues {
     }
 }
 
+/// What one window carried before the agent first touched it: only the attributes Windows lets
+/// us read back (`DwmGetWindowAttribute` refuses the colours). `None` means "could not read".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Prior {
+    pub dark: Option<u32>,
+    pub corner: Option<u32>,
+    pub backdrop: Option<u32>,
+}
+
+/// What to write to a window to go from carrying `applied` (what the agent set on it so far;
+/// empty for a window it has not touched) to `wanted`, given its `prior`:
+/// - an attribute in `wanted` is set to that value;
+/// - an attribute in `applied` but not in `wanted` goes back to the prior value (the system
+///   default when the prior could not be read; always the default for the colours);
+/// - anything else is left alone.
+///
+/// A full reset is `values_for(prior, applied, &DwmValues::default())`.
+pub fn values_for(prior: &Prior, applied: &DwmValues, wanted: &DwmValues) -> DwmValues {
+    fn pick(wanted: Option<u32>, applied: Option<u32>, back: u32) -> Option<u32> {
+        wanted.or_else(|| applied.map(|_| back))
+    }
+    DwmValues {
+        corner: pick(
+            wanted.corner,
+            applied.corner,
+            prior.corner.unwrap_or(CORNER_DEFAULT),
+        ),
+        border: pick(wanted.border, applied.border, DWMWA_COLOR_DEFAULT),
+        caption: pick(wanted.caption, applied.caption, DWMWA_COLOR_DEFAULT),
+        text: pick(wanted.text, applied.text, DWMWA_COLOR_DEFAULT),
+        backdrop: pick(
+            wanted.backdrop,
+            applied.backdrop,
+            prior.backdrop.unwrap_or(BACKDROP_AUTO),
+        ),
+        dark_mode: pick(wanted.dark_mode, applied.dark_mode, prior.dark.unwrap_or(0)),
+    }
+}
+
+/// The cheap part of [`should_style`], decidable from the style bits alone: a real title bar,
+/// not a child, not a tool window. The hook runs this before it asks Windows about the process.
+pub fn may_have_title_bar(style: u32, ex_style: u32) -> bool {
+    style & WS_CAPTION == WS_CAPTION && style & WS_CHILD == 0 && ex_style & WS_EX_TOOLWINDOW == 0
+}
+
 /// What the agent learned about one window.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WindowInfo {
@@ -204,7 +251,7 @@ pub fn should_style(info: &WindowInfo, exclude: &[String]) -> bool {
     if !info.visible || !info.is_top_level || info.own_process || info.covers_monitor {
         return false;
     }
-    if info.style & WS_CAPTION != WS_CAPTION || info.ex_style & WS_EX_TOOLWINDOW != 0 {
+    if !may_have_title_bar(info.style, info.ex_style) {
         return false;
     }
     if SHELL_CLASSES.contains(&info.class.as_str()) {
@@ -385,6 +432,145 @@ mod tests {
             }
         );
         assert_eq!(v.attributes().len(), 6);
+    }
+
+    fn dark_on() -> DwmValues {
+        resolve(
+            &WindowStyle {
+                dark_title: true,
+                ..Default::default()
+            },
+            Rgb(0, 0, 0),
+        )
+    }
+
+    #[test]
+    fn first_styling_writes_exactly_the_wanted_values() {
+        let wanted = resolve(
+            &WindowStyle {
+                corners: CornerStyle::Round,
+                dark_title: true,
+                ..Default::default()
+            },
+            Rgb(1, 2, 3),
+        );
+        let prior = Prior {
+            dark: Some(1),
+            corner: Some(3),
+            backdrop: Some(2),
+        };
+        assert_eq!(values_for(&prior, &DwmValues::default(), &wanted), wanted);
+    }
+
+    #[test]
+    fn dropping_an_attribute_restores_the_prior_not_the_default() {
+        let applied = dark_on();
+        let prior = Prior {
+            dark: Some(1),
+            ..Default::default()
+        };
+        let back = values_for(&prior, &applied, &DwmValues::default());
+        assert_eq!(back.dark_mode, Some(1));
+        assert_eq!(back.corner, None);
+        // Prior not readable: the default, as before.
+        let unknown = values_for(&Prior::default(), &applied, &DwmValues::default());
+        assert_eq!(unknown.dark_mode, Some(0));
+    }
+
+    #[test]
+    fn restore_uses_prior_for_readable_attributes_and_default_for_colours() {
+        let applied = resolve(
+            &WindowStyle {
+                corners: CornerStyle::Round,
+                border: BorderStyle::None,
+                caption: CaptionStyle::Accent,
+                backdrop: Backdrop::Mica,
+                dark_title: true,
+            },
+            Rgb(1, 2, 3),
+        );
+        let prior = Prior {
+            dark: Some(1),
+            corner: Some(3),
+            backdrop: Some(4),
+        };
+        let r = values_for(&prior, &applied, &DwmValues::default());
+        assert_eq!(r.corner, Some(3));
+        assert_eq!(r.backdrop, Some(4));
+        assert_eq!(r.dark_mode, Some(1));
+        assert_eq!(r.border, Some(DWMWA_COLOR_DEFAULT));
+        assert_eq!(r.caption, Some(DWMWA_COLOR_DEFAULT));
+        assert_eq!(r.text, Some(DWMWA_COLOR_DEFAULT));
+        // With a default prior this is exactly `DwmValues::reset`.
+        assert_eq!(
+            values_for(&Prior::default(), &applied, &DwmValues::default()),
+            applied.reset()
+        );
+    }
+
+    #[test]
+    fn changing_style_overrides_and_returns_only_what_was_dropped() {
+        let applied = resolve(
+            &WindowStyle {
+                corners: CornerStyle::Round,
+                dark_title: true,
+                ..Default::default()
+            },
+            Rgb(0, 0, 0),
+        );
+        let wanted = resolve(
+            &WindowStyle {
+                corners: CornerStyle::Square,
+                backdrop: Backdrop::Mica,
+                ..Default::default()
+            },
+            Rgb(0, 0, 0),
+        );
+        let prior = Prior {
+            dark: Some(1),
+            corner: Some(0),
+            backdrop: Some(0),
+        };
+        let w = values_for(&prior, &applied, &wanted);
+        assert_eq!(w.corner, Some(1));
+        assert_eq!(w.backdrop, Some(2));
+        assert_eq!(w.dark_mode, Some(1));
+        assert_eq!(w.border, None);
+    }
+
+    #[test]
+    fn nothing_applied_and_nothing_wanted_writes_nothing() {
+        let prior = Prior {
+            dark: Some(1),
+            corner: Some(2),
+            backdrop: Some(3),
+        };
+        assert!(values_for(&prior, &DwmValues::default(), &DwmValues::default()).is_empty());
+    }
+
+    #[test]
+    fn title_bar_prefilter_never_admits_what_should_style_refuses() {
+        for style in [
+            0,
+            WS_CAPTION,
+            WS_CAPTION | WS_CHILD,
+            0x0080_0000,
+            WS_CAPTION | 0x0001_0000,
+        ] {
+            for ex_style in [0, WS_EX_TOOLWINDOW] {
+                let info = WindowInfo {
+                    style,
+                    ex_style,
+                    ..normal()
+                };
+                if !may_have_title_bar(style, ex_style) {
+                    assert!(!should_style(&info, &[]), "{style:#x} {ex_style:#x}");
+                }
+            }
+        }
+        assert!(may_have_title_bar(WS_CAPTION | 0x0001_0000, 0));
+        assert!(!may_have_title_bar(WS_CAPTION | WS_CHILD, 0));
+        assert!(!may_have_title_bar(WS_CAPTION, WS_EX_TOOLWINDOW));
     }
 
     #[test]
