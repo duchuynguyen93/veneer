@@ -8,6 +8,7 @@ pub mod engine;
 pub mod error;
 pub mod model;
 pub mod packs;
+pub mod palette;
 pub mod presets;
 pub mod snapshot;
 pub mod store;

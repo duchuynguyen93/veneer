@@ -246,6 +246,26 @@ fn a_cursor_edit_is_stored_as_an_override() {
 }
 
 #[test]
+fn a_wallpaper_edit_is_stored_as_an_override_and_old_overrides_still_load() {
+    use veneer_core::PresetOverride;
+    let base = builtin().remove(0);
+    let mut edited = base.clone();
+    edited.look.wallpaper = WallpaperSpec::File {
+        path: "/home/me/mine.png".to_string(),
+    };
+    let ov = PresetOverride::diff(&base, &edited);
+    assert_eq!(ov.wallpaper, Some(edited.look.wallpaper.clone()));
+    assert_eq!(ov.resolve(&base), edited);
+    // Back to the preset's own wallpaper: nothing left to store.
+    assert!(PresetOverride::diff(&base, &base).wallpaper.is_none());
+    // Settings written before the field existed still load.
+    let old: PresetOverride = serde_json::from_str(r#"{"corner_radius":4.0}"#).unwrap();
+    assert_eq!(old.wallpaper, None);
+    let json = serde_json::to_string(&ov).unwrap();
+    assert_eq!(serde_json::from_str::<PresetOverride>(&json).unwrap(), ov);
+}
+
+#[test]
 fn builtin_window_styles_match_the_plan() {
     use veneer_core::{Backdrop, BorderStyle, CaptionStyle, CornerStyle, ThemeMode};
     let presets = builtin();

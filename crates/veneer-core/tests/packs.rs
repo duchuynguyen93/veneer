@@ -861,3 +861,101 @@ fn a_broken_installed_theme_is_skipped() {
         .collect();
     assert_eq!(ids, ["good"]);
 }
+
+#[test]
+fn save_as_theme_installs_a_custom_image_and_suffixes_taken_ids() {
+    let env = env();
+    let img = env.root.join("mine.png");
+    fs::write(&img, png(40, 30)).unwrap();
+    let preset = file_wallpaper(&img);
+
+    let first = packs::save_as_theme(&env.store, &preset, "My Look", "Ada").unwrap();
+    assert_eq!(first.id, "my-look");
+    assert_eq!(first.name, "My Look");
+    assert_eq!(first.meta.author, "Ada");
+    assert_eq!(
+        stored_files(&env, "my-look"),
+        ["theme.toml", "wallpaper.png"]
+    );
+    let listed = list_imported(&env.store);
+    assert_eq!(listed.len(), 1);
+    let WallpaperSpec::File { path } = &listed[0].look.wallpaper else {
+        panic!("expected a file wallpaper");
+    };
+    assert!(Path::new(path).starts_with(env.store.themes_dir().join("my-look")));
+
+    // Same name, other content: a new id, not a replacement.
+    let mut other = preset.clone();
+    other.look.accent = Rgb(1, 2, 3);
+    let second = packs::save_as_theme(&env.store, &other, "My Look", "Ada").unwrap();
+    assert_eq!(second.id, "my-look-2");
+    assert_eq!(list_imported(&env.store).len(), 2);
+
+    // No temp pack is left behind.
+    let leftovers: Vec<_> = fs::read_dir(env.store.cache_dir())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".veneer"))
+        .collect();
+    assert!(leftovers.is_empty());
+}
+
+#[test]
+fn save_as_theme_keeps_generated_wallpapers_and_refuses_an_empty_name() {
+    let env = env();
+    let preset = orchard();
+    let done = packs::save_as_theme(&env.store, &preset, "  Copy  ", "").unwrap();
+    assert_eq!(done.name, "Copy");
+    assert_eq!(stored_files(&env, "copy"), ["theme.toml"]);
+    assert_eq!(
+        list_imported(&env.store)[0].look.wallpaper,
+        preset.look.wallpaper
+    );
+    assert!(matches!(
+        packs::save_as_theme(&env.store, &preset, "   ", ""),
+        Err(PackError::BadTheme(_))
+    ));
+}
+
+#[test]
+fn save_as_theme_drops_an_image_that_is_not_a_picture() {
+    let env = env();
+    let bad = env.root.join("bad.png");
+    fs::write(&bad, b"not an image").unwrap();
+    let done = packs::save_as_theme(&env.store, &file_wallpaper(&bad), "Broken", "").unwrap();
+    assert!(
+        done.warnings
+            .iter()
+            .any(|w| matches!(w, PackWarning::WallpaperDropped(_)))
+    );
+    assert!(matches!(
+        list_imported(&env.store)[0].look.wallpaper,
+        WallpaperSpec::Solid { .. }
+    ));
+}
+
+#[test]
+fn check_image_file_applies_the_pack_limits() {
+    let env = env();
+    let ok = env.root.join("a.png");
+    fs::write(&ok, png(10, 10)).unwrap();
+    assert_eq!(packs::check_image_file(&ok).unwrap(), "png");
+
+    let text = env.root.join("b.png");
+    fs::write(&text, b"hello").unwrap();
+    assert!(matches!(
+        packs::check_image_file(&text),
+        Err(PackError::BadImage(_))
+    ));
+
+    let gif = env.root.join("c.gif");
+    fs::write(&gif, b"GIF89a\x01\x00\x01\x00\x00\x00\x00;").unwrap();
+    assert!(matches!(
+        packs::check_image_file(&gif),
+        Err(PackError::BadImage(_))
+    ));
+    assert!(matches!(
+        packs::check_image_file(&env.root.join("missing.png")),
+        Err(PackError::Io(_))
+    ));
+}

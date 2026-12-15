@@ -204,14 +204,8 @@ impl VeneerApp {
         let ring = theme::ui_accent_color(preset.look.accent);
         let selected = ix == self.selected;
         let imported = self.is_imported(ix);
-        let thumb = mock_screen(
-            &preset,
-            self.previews.get(&preset.id).cloned(),
-            THUMB_W - 8.,
-            false,
-            8.,
-        )
-        .rounded(px(8.));
+        let thumb =
+            mock_screen(&preset, self.preview_of(&preset), THUMB_W - 8., false, 8.).rounded(px(8.));
         div()
             .id(("card", ix))
             .group(format!("card-{ix}"))
@@ -530,23 +524,17 @@ impl VeneerApp {
         let screen_w = (stage_w - STAGE_PAD * 2.0)
             .min(max_h * 16.0 / 9.0)
             .max(320.0);
-        let screen = mock_screen(
-            &preset,
-            self.previews.get(&preset.id).cloned(),
-            screen_w,
-            true,
-            14.,
-        )
-        .rounded(px(14.))
-        .border_1()
-        .border_color(theme::color(theme::BORDER_STRONG))
-        .shadow(vec![BoxShadow {
-            color: theme::color(0x000000).opacity(0.55),
-            offset: point(px(0.), px(24.)),
-            blur_radius: px(48.),
-            spread_radius: px(0.),
-            inset: false,
-        }]);
+        let screen = mock_screen(&preset, self.preview_of(&preset), screen_w, true, 14.)
+            .rounded(px(14.))
+            .border_1()
+            .border_color(theme::color(theme::BORDER_STRONG))
+            .shadow(vec![BoxShadow {
+                color: theme::color(0x000000).opacity(0.55),
+                offset: point(px(0.), px(24.)),
+                blur_radius: px(48.),
+                spread_radius: px(0.),
+                inset: false,
+            }]);
         let builtin_cards: Vec<_> = (0..self.builtin_len)
             .map(|ix| self.preset_card(ix, cx).into_any_element())
             .collect();
@@ -1048,6 +1036,50 @@ impl VeneerApp {
         ))
     }
 
+    /// "Save as new theme": the name field.
+    fn save_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let input = self.save_name.as_ref()?;
+        let name = self.effective(self.selected).name;
+        Some(self.dialog_frame(
+            "layers",
+            theme::color(theme::TEXT_2),
+            self.tr("ui.save.title"),
+            vec![
+                self.dialog_text(
+                    tf(self.lang, "ui.save.body", &[("name", &name)]),
+                    theme::TEXT_2,
+                ),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(overline(&self.tr("ui.save.name")))
+                    .child(Input::new(input))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::color(theme::TEXT_3))
+                            .child(self.tr("ui.save.name_hint")),
+                    )
+                    .into_any_element(),
+            ],
+            vec![
+                self.dialog_button(
+                    "save-cancel",
+                    self.tr("ui.pack.cancel"),
+                    None,
+                    Box::new(cx.listener(|this, _, _, cx| this.cancel_save_as(cx))),
+                ),
+                self.dialog_button(
+                    "save-go",
+                    self.tr("ui.save.go"),
+                    Some(self.accent_now()),
+                    Box::new(cx.listener(|this, _, window, cx| this.confirm_save_as(window, cx))),
+                ),
+            ],
+        ))
+    }
+
     fn toast_pill(&self) -> Option<Div> {
         let key = self.toast?;
         Some(
@@ -1086,7 +1118,8 @@ impl Render for VeneerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = theme::ui_accent_color(self.effective(self.selected).look.accent);
         // Keys need a focused view under the root. A closed text field takes its focus with it.
-        if self.export_author.is_none() && !self.focus.contains_focused(window, cx) {
+        let typing = self.export_author.is_some() || self.save_name.is_some();
+        if !typing && !self.focus.contains_focused(window, cx) {
             window.focus(&self.focus, cx);
         }
         div()
@@ -1094,7 +1127,7 @@ impl Render for VeneerApp {
             .size_full()
             .flex()
             .flex_col()
-            .key_context(if self.export_author.is_some() {
+            .key_context(if typing {
                 keys::MODAL_CONTEXT
             } else {
                 keys::CONTEXT
@@ -1141,6 +1174,7 @@ impl Render for VeneerApp {
             .children(self.import_dialog(cx))
             .children(self.delete_dialog(cx))
             .children(self.export_dialog(cx))
+            .children(self.save_dialog(cx))
             .children(self.message_dialog(cx))
             .children(self.toast_pill())
     }

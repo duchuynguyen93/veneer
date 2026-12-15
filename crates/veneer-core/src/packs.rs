@@ -749,6 +749,52 @@ pub fn export_pack(
     Ok(warnings)
 }
 
+/// "Save as new theme": `preset` (the user's changes already applied) becomes an installed
+/// theme called `name`. It is built as a `.veneer` file with [`export_pack`] and installed with
+/// [`import_pack`], so a custom image is copied in as `pack:wallpaper.*`, the same checks run as
+/// for any imported theme, and a taken id gets a `-2` suffix. The warnings of both steps come
+/// back in `ImportedTheme::warnings`.
+pub fn save_as_theme(
+    store: &Store,
+    preset: &Preset,
+    name: &str,
+    author: &str,
+) -> Result<ImportedTheme, PackError> {
+    let name = lossy(name, MAX_NAME);
+    if name.trim().is_empty() {
+        return Err(PackError::BadTheme("the theme needs a name".into()));
+    }
+    let mut p = preset.clone();
+    p.id = normalize_id(&name);
+    p.name = name;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    fs::create_dir_all(store.cache_dir())?;
+    let tmp = store
+        .cache_dir()
+        .join(format!(".save-{}-{nanos}.veneer", std::process::id()));
+    let result = export_pack(&p, &PackMeta::new(author), &tmp).and_then(|mut warnings| {
+        let mut done = import_pack(store, &tmp)?;
+        warnings.append(&mut done.warnings);
+        done.warnings = warnings;
+        Ok(done)
+    });
+    let _ = fs::remove_file(&tmp);
+    result
+}
+
+/// Checks a picture the user chose as a wallpaper with the limits packs use (PNG or JPEG, at most
+/// 32 MB and 8192 pixels a side, decodes cleanly). Returns `png` or `jpg`.
+pub fn check_image_file(path: &Path) -> Result<&'static str, PackError> {
+    if fs::metadata(path)?.len() > MAX_IMAGE_BYTES {
+        return Err(PackError::EntryTooLarge {
+            name: display_name(&path.file_name().unwrap_or_default().to_string_lossy()),
+        });
+    }
+    validate_image(&fs::read(path)?)
+}
+
 /// The user's wallpaper file as a pack image, or the reason it cannot be one.
 fn export_image(path: &str) -> Result<Image, String> {
     let len = fs::metadata(path)
