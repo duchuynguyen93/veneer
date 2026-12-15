@@ -22,6 +22,9 @@ use crate::store::Store;
 use crate::wallpaper::{self, WallpaperSpec};
 use crate::window_style::WindowStyleConfig;
 
+mod plan;
+pub use plan::{PlannedChange, plan_changes};
+
 /// What the user asked for beyond the preset itself.
 #[derive(Clone, Debug, Default)]
 pub struct ApplyOptions {
