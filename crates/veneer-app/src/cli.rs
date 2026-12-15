@@ -172,7 +172,7 @@ fn apply(
     }
 }
 
-/// `veneer agent [--shutdown]`.
+/// `veneer agent [--shutdown | --autostart]`; `--autostart` is what the Run entry passes.
 #[cfg(windows)]
 fn agent(args: &[String], store: &Store) -> i32 {
     if args.iter().any(|a| a == "--shutdown") {
@@ -199,6 +199,7 @@ fn agent(args: &[String], store: &Store) -> i32 {
             pause: tr("agent.pause"),
             quit: tr("agent.quit"),
         },
+        autostart: args.iter().any(|a| a == "--autostart"),
     })
 }
 

@@ -7,11 +7,13 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use veneer_core::window_style::{DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE};
+use veneer_core::window_style::{
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+};
 use veneer_core::{Backdrop, CornerStyle, Store, WindowStyle, WindowStyleConfig};
-use veneer_win::agent::find_agent;
+use veneer_win::agent::{find_agent, post_reload};
 use veneer_win::host_window::HostWindow;
-use veneer_win::window_style::get_attribute;
+use veneer_win::window_style::{get_attribute, set_attribute};
 
 /// One agent per user session, so the tests take turns.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -142,6 +144,110 @@ fn agent_styles_windows_and_gives_them_back_on_shutdown() {
             "{name}"
         );
     }
+}
+
+fn dark(host: &HostWindow) -> Option<u32> {
+    get_attribute(host.hwnd(), DWMWA_USE_IMMERSIVE_DARK_MODE).ok()
+}
+
+/// The agent hands a window back what it had, not the system default: a window that set its
+/// own dark mode keeps it when the style drops `dark_title` (a reload) and after shutdown.
+#[test]
+fn agent_restores_the_windows_own_values() {
+    if !enabled() {
+        eprintln!("skipped: set VENEER_SYSTEM_TESTS=1 to run");
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::new(tmp.path());
+    let config = |dark_title| WindowStyleConfig {
+        enabled: true,
+        style: WindowStyle {
+            corners: CornerStyle::Round,
+            dark_title,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    store.save_window_style(&config(true)).unwrap();
+    assert!(find_agent().is_none(), "an agent is already running");
+
+    // `own` chose dark mode itself; `plain` did not.
+    let own = HostWindow::new();
+    set_attribute(own.hwnd(), DWMWA_USE_IMMERSIVE_DARK_MODE, 1).expect("set own dark mode");
+    let plain = HostWindow::new();
+    assert_eq!(
+        dark(&own),
+        Some(1),
+        "the test window did not take dark mode"
+    );
+    assert_eq!(dark(&plain), Some(0));
+
+    let mut agent = Guard(
+        veneer(tmp.path())
+            .arg("agent")
+            .spawn()
+            .expect("start agent"),
+    );
+    let log = || std::fs::read_to_string(store.log_path()).unwrap_or_default();
+    assert!(
+        until(Duration::from_secs(10), || find_agent().is_some()),
+        "the agent window never appeared; log:\n{}",
+        log()
+    );
+    assert!(
+        until(Duration::from_secs(5), || dark(&plain) == Some(1)
+            && corner(&own) == Some(2)),
+        "the windows were not styled (plain dark {:?}, own corner {:?}); log:\n{}",
+        dark(&plain),
+        corner(&own),
+        log()
+    );
+    assert_eq!(dark(&own), Some(1));
+
+    // The style drops `dark_title` (corners stay, so the config really changes): `plain` goes
+    // back to 0 and `own` must stay at its own 1 rather than be reset to 0.
+    store.save_window_style(&config(false)).unwrap();
+    assert!(post_reload(), "no agent to reload");
+    assert!(
+        until(Duration::from_secs(5), || dark(&plain) == Some(0)),
+        "dark mode was not given back after the reload; log:\n{}",
+        log()
+    );
+    assert_eq!(
+        dark(&own),
+        Some(1),
+        "the reload took the window's own dark mode"
+    );
+    assert_eq!(
+        corner(&own),
+        Some(2),
+        "the corners flickered off in the reload"
+    );
+
+    let status = veneer(tmp.path())
+        .args(["agent", "--shutdown"])
+        .status()
+        .expect("shutdown");
+    assert!(status.success());
+    assert!(
+        until(Duration::from_secs(5), || agent
+            .0
+            .try_wait()
+            .ok()
+            .flatten()
+            .is_some()),
+        "the agent did not exit; log:\n{}",
+        log()
+    );
+    assert_eq!(
+        dark(&own),
+        Some(1),
+        "shutdown took the window's own dark mode"
+    );
+    assert_eq!(dark(&plain), Some(0));
+    assert_eq!(corner(&own), Some(0));
 }
 
 #[test]

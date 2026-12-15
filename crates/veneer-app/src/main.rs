@@ -66,6 +66,10 @@ fn main() {
         }
     };
     logging::init(&store);
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe() {
+        veneer_win::agent::ensure_running(&exe, &store);
+    }
 
     gpui_kit::application()
         .with_assets(assets::Assets)

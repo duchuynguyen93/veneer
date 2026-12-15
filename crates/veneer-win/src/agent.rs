@@ -6,13 +6,13 @@
 //! tray callbacks and `FindWindowW` both need a real top-level window.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use veneer_core::window_style::{DwmValues, resolve, should_style};
+use veneer_core::window_style::{DwmValues, Prior, resolve, should_style, values_for};
 use veneer_core::{SettingValue, Store, WindowStyleConfig};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
@@ -26,17 +26,20 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CHILDID_SELF, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, EVENT_OBJECT_SHOW, FindWindowW, GetCursorPos, GetMessageW,
-    HICON, IDI_APPLICATION, IsWindow, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
-    OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL,
-    WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    DestroyWindow, DispatchMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_SHOW, FindWindowW,
+    GetCursorPos, GetMessageW, HICON, IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MSG, OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DESTROY, WM_LBUTTONDBLCLK,
+    WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::reg::{self, describe};
-use crate::window_style::{apply_values, hwnd_of, top_level_windows, window_info};
+use crate::window_style::{
+    apply_values, hwnd_of, is_window, may_be_styled, read_prior, top_level_windows, window_info,
+    window_info_with,
+};
 
 /// Window class of the agent's hidden window; also how the app finds a running agent.
 pub const CLASS: PCWSTR = w!("Veneer.Agent");
@@ -44,6 +47,10 @@ const MUTEX: PCWSTR = w!("Local\\Veneer.Agent");
 /// Auto-start entry under `HKCU\...\Run`.
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "Veneer";
+/// Flag of the Run entry: only a start with Windows honours the Shift escape hatch.
+const AUTOSTART_FLAG: &str = "--autostart";
+/// The pid -> executable cache is dropped when it grows past this (and on every reload).
+const EXE_CACHE_MAX: usize = 512;
 
 /// Tray callback message.
 const WM_TRAY: u32 = 0x8000 + 1; // WM_APP + 1
@@ -66,6 +73,8 @@ pub struct AgentOptions {
     /// The executable "Open Veneer" starts.
     pub exe: PathBuf,
     pub strings: AgentStrings,
+    /// Started by the Run entry (`--autostart`), not by the app or by hand.
+    pub autostart: bool,
 }
 
 fn registered(name: PCWSTR, cell: &'static OnceLock<u32>) -> u32 {
@@ -115,10 +124,11 @@ fn spawn_detached(exe: &Path, args: &[&str]) -> std::io::Result<()> {
 
 /// What the app tells the agent (see `Backend::set_window_style`). Turned on: make sure an agent
 /// runs and starts with Windows. Turned off: let the running agent reset the windows and quit,
-/// and stop starting it.
-pub fn set_wanted(exe: &Path, wanted: bool) -> Result<(), String> {
+/// and stop starting it; with no agent running, do that reset here from `old`, the config the
+/// windows were last styled with.
+pub fn set_wanted(exe: &Path, wanted: bool, old: Option<&WindowStyleConfig>) -> Result<(), String> {
     if wanted {
-        let command = format!("\"{}\" agent", exe.display());
+        let command = format!("\"{}\" agent {AUTOSTART_FLAG}", exe.display());
         reg::write_hkcu_raw(RUN_KEY, RUN_VALUE, Some(&SettingValue::Str(command)))
             .map_err(|e| format!("cannot write the Run entry: {}", describe(&e)))?;
         // A fresh agent reads the config itself; a running one is told to.
@@ -127,10 +137,52 @@ pub fn set_wanted(exe: &Path, wanted: bool) -> Result<(), String> {
         }
         Ok(())
     } else {
-        post_reload();
+        if !post_reload()
+            && let Some(old) = old
+        {
+            reset_orphans(old);
+        }
         reg::write_hkcu_raw(RUN_KEY, RUN_VALUE, None)
             .map_err(|e| format!("cannot remove the Run entry: {}", describe(&e)))
     }
+}
+
+/// Called once when the app starts: styling is on but no agent runs (it crashed, was killed, or
+/// the user quit it from the tray), so start one. Without `--autostart`: the user just opened
+/// the app, which is not the "Shift while signing in" case.
+pub fn ensure_running(exe: &Path, store: &Store) {
+    if find_agent().is_some() || !store.load_window_style().is_some_and(|c| c.enabled) {
+        return;
+    }
+    match spawn_detached(exe, &["agent"]) {
+        Ok(()) => log::info!("agent: started again because window styling is on"),
+        Err(e) => log::warn!("agent: cannot start it: {e}"),
+    }
+}
+
+/// One pass over the desktop for when the agent is gone and styling is switched off: puts
+/// back what `old` set. No prior values exist any more, so the readable attributes go to the
+/// system default (a window whose own dark mode was on loses it; acceptable, the alternative
+/// is leaving the theme on windows for good).
+fn reset_orphans(old: &WindowStyleConfig) {
+    if !old.enabled {
+        return;
+    }
+    let undo = resolve(&old.style, old.accent).reset();
+    if undo.is_empty() {
+        return;
+    }
+    // SAFETY: plain FFI.
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let mut count = 0;
+    for raw in top_level_windows() {
+        let hwnd = hwnd_of(raw);
+        if may_be_styled(hwnd) && should_style(&window_info(hwnd, own_pid), &old.exclude) {
+            apply_values(hwnd, &undo);
+            count += 1;
+        }
+    }
+    log::info!("agent: no agent was running, reset {count} window(s) directly");
 }
 
 /// `veneer agent --shutdown`: tells the running agent to reset the windows and exit, waits up to
@@ -150,17 +202,27 @@ pub fn shutdown() -> i32 {
     0
 }
 
+/// A window the agent has styled (or did, and gave back).
+struct Tracked {
+    /// What it carried before the first write; kept until the window is destroyed.
+    prior: Prior,
+    /// Carries `State::values` now.
+    active: bool,
+}
+
 struct State {
     store: Store,
     exe: PathBuf,
     strings: AgentStrings,
     own_pid: u32,
     config: Option<WindowStyleConfig>,
-    /// What the styled windows currently carry; `None` while nothing is styled.
+    /// What the active windows currently carry; `None` while nothing is styled.
     values: Option<DwmValues>,
     paused: bool,
-    /// Raw `HWND` values of the windows styled with `values`.
-    styled: HashSet<isize>,
+    /// Windows by raw `HWND` value.
+    windows: HashMap<isize, Tracked>,
+    /// Executable name per process id (opening a process is the costly part of a check).
+    exe_cache: HashMap<u32, String>,
     /// Refusals per executable name, so each is logged once.
     refused: HashMap<String, u32>,
     hook: Option<HWINEVENTHOOK>,
@@ -181,22 +243,46 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 }
 
 impl State {
+    /// Whether `hwnd` may be styled under the current config.
+    fn qualifies(&mut self, hwnd: HWND) -> bool {
+        let Some(cfg) = &self.config else {
+            return false;
+        };
+        if !may_be_styled(hwnd) {
+            return false;
+        }
+        let cache = &mut self.exe_cache;
+        let info = window_info_with(hwnd, self.own_pid, |pid| cached_exe_name(cache, pid));
+        should_style(&info, &cfg.exclude)
+    }
+
     fn style_window(&mut self, raw: isize) {
-        let (Some(values), Some(cfg)) = (self.values, &self.config) else {
+        let Some(values) = self.values else {
             return;
         };
-        if self.styled.contains(&raw) {
+        if self.windows.get(&raw).is_some_and(|t| t.active) {
             return;
         }
         let hwnd = hwnd_of(raw);
-        let info = window_info(hwnd, self.own_pid);
-        if !should_style(&info, &cfg.exclude) {
+        if !self.qualifies(hwnd) {
             return;
         }
-        let refused = apply_values(hwnd, &values);
+        // The window's own values, read before the first write only: later reads would see ours.
+        let prior = self
+            .windows
+            .get(&raw)
+            .map_or_else(|| read_prior(hwnd), |t| t.prior);
+        let refused = apply_values(hwnd, &values_for(&prior, &DwmValues::default(), &values));
         // Counted as styled even when refused, so the same window is not retried on every show.
-        self.styled.insert(raw);
+        self.windows.insert(
+            raw,
+            Tracked {
+                prior,
+                active: true,
+            },
+        );
         if !refused.is_empty() {
+            let info = window_info(hwnd, self.own_pid);
             let key = if info.exe_name.is_empty() {
                 format!("({})", info.class)
             } else {
@@ -214,30 +300,50 @@ impl State {
         }
     }
 
-    /// Hands every styled window that still exists back to the system.
-    fn reset_all(&mut self) {
-        let Some(values) = self.values.take() else {
-            self.styled.clear();
-            return;
-        };
-        let undo = values.reset();
-        let mut count = 0;
-        for raw in self.styled.drain() {
+    /// Moves the active windows from `old` (what they carry) to `self.values`: new values
+    /// overwrite, attributes no longer wanted go back to the window's prior. A window that no
+    /// longer qualifies (new exclusion) gets everything back. Handles of destroyed windows are
+    /// forgotten.
+    fn retarget(&mut self, old: Option<DwmValues>) {
+        let old = old.unwrap_or_default();
+        self.windows.retain(|raw, _| is_window(hwnd_of(*raw)));
+        let active: Vec<isize> = self
+            .windows
+            .iter()
+            .filter(|(_, t)| t.active)
+            .map(|(raw, _)| *raw)
+            .collect();
+        for raw in active {
             let hwnd = hwnd_of(raw);
-            // SAFETY: `IsWindow` accepts any handle value.
-            if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-                apply_values(hwnd, &undo);
-                count += 1;
+            let keep = self.values.is_some() && self.qualifies(hwnd);
+            let wanted = if keep {
+                self.values.unwrap_or_default()
+            } else {
+                DwmValues::default()
+            };
+            if let Some(t) = self.windows.get_mut(&raw) {
+                apply_values(hwnd, &values_for(&t.prior, &old, &wanted));
+                t.active = keep;
             }
         }
-        log::info!("agent: reset {count} window(s)");
+    }
+
+    /// Hands every styled window that still exists back to its own values.
+    fn reset_all(&mut self) {
+        let before = self.windows.values().filter(|t| t.active).count();
+        let old = self.values.take();
+        self.retarget(old);
+        log::info!("agent: reset {before} window(s)");
     }
 
     fn style_existing(&mut self) {
         for raw in top_level_windows() {
             self.style_window(raw);
         }
-        log::info!("agent: {} window(s) styled", self.styled.len());
+        log::info!(
+            "agent: {} window(s) styled",
+            self.windows.values().filter(|t| t.active).count()
+        );
     }
 
     fn wanted(&self) -> Option<DwmValues> {
@@ -248,29 +354,40 @@ impl State {
         Some(resolve(&cfg.style, cfg.accent))
     }
 
-    /// Re-reads the config and brings the windows in line. Returns false when styling is
-    /// switched off for good (the agent then exits).
-    fn reload(&mut self) -> bool {
-        let new = self.store.load_window_style();
-        let enabled = new.as_ref().is_some_and(|c| c.enabled);
-        let changed = new != self.config;
-        self.config = new;
-        if changed {
-            // New style or new exclusions: start from the system's own look.
-            self.reset_all();
+    /// Brings the windows in line with the config and the pause state.
+    fn refresh(&mut self) {
+        let old = self.values.take();
+        self.values = self.wanted();
+        self.retarget(old);
+        if self.values.is_some() {
+            self.style_existing();
         }
-        if !enabled {
-            return false;
-        }
-        match self.wanted() {
-            Some(values) => {
-                self.values = Some(values);
-                self.style_existing();
-            }
-            None => self.reset_all(),
-        }
-        true
     }
+
+    /// Re-reads the config and brings the windows in line. Returns false when styling is
+    /// switched off for good (the agent then exits). A changed style is laid over the old one,
+    /// not reset first, so the window never flashes through the system look.
+    fn reload(&mut self) -> bool {
+        self.config = self.store.load_window_style();
+        self.exe_cache.clear();
+        self.refresh();
+        self.config.as_ref().is_some_and(|c| c.enabled)
+    }
+}
+
+/// `exe_name_of` through the cache; failures are not cached (the process may be openable later).
+fn cached_exe_name(cache: &mut HashMap<u32, String>, pid: u32) -> String {
+    if let Some(name) = cache.get(&pid) {
+        return name.clone();
+    }
+    let name = crate::window_style::exe_name_of(pid);
+    if !name.is_empty() {
+        if cache.len() >= EXE_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(pid, name.clone());
+    }
+    name
 }
 
 fn add_tray(hwnd: HWND) {
@@ -371,13 +488,7 @@ fn toggle_pause() {
             "agent: styling {}",
             if s.paused { "paused" } else { "resumed" }
         );
-        match s.wanted() {
-            Some(values) => {
-                s.values = Some(values);
-                s.style_existing();
-            }
-            None => s.reset_all(),
-        }
+        s.refresh();
     });
 }
 
@@ -397,15 +508,26 @@ fn quit(hwnd: HWND) {
 
 unsafe extern "system" fn on_event(
     _hook: HWINEVENTHOOK,
-    _event: u32,
+    event: u32,
     hwnd: HWND,
     id_object: i32,
     id_child: i32,
     _thread: u32,
     _time: u32,
 ) {
-    if id_object == OBJID_WINDOW.0 && id_child == CHILDID_SELF as i32 && !hwnd.0.is_null() {
-        with_state(|s| s.style_window(hwnd.0 as isize));
+    if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 || hwnd.0.is_null() {
+        return;
+    }
+    let raw = hwnd.0 as isize;
+    match event {
+        EVENT_OBJECT_SHOW => {
+            with_state(|s| s.style_window(raw));
+        }
+        // A handle value can be handed out again; forget it with the window.
+        EVENT_OBJECT_DESTROY => {
+            with_state(|s| s.windows.remove(&raw));
+        }
+        _ => {}
     }
 }
 
@@ -459,10 +581,11 @@ fn load_icon() -> HICON {
 
 /// Runs the agent until it is told to quit. Returns the process exit code.
 pub fn run(opts: AgentOptions) -> i32 {
-    // Holding Shift while the agent starts is the way out if styling ever misbehaves.
+    // Holding Shift while Windows starts the agent is the way out if styling ever misbehaves.
+    // Only the Run entry's `--autostart` start honours it: starts from the app do not.
     // SAFETY: plain FFI.
-    if unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) } < 0 {
-        log::info!("agent: Shift held at start, not styling anything");
+    if opts.autostart && unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) } < 0 {
+        log::info!("agent: Shift held at sign-in, not styling anything");
         return 0;
     }
     // SAFETY: plain FFI; the mutex handle is kept for the life of the process, which is what
@@ -494,7 +617,8 @@ pub fn run(opts: AgentOptions) -> i32 {
             config: None,
             values: None,
             paused: false,
-            styled: HashSet::new(),
+            windows: HashMap::new(),
+            exe_cache: HashMap::new(),
             refused: HashMap::new(),
             hook: None,
             icon: load_icon(),
@@ -537,8 +661,9 @@ pub fn run(opts: AgentOptions) -> i32 {
     // SAFETY: `on_event` matches WINEVENTPROC; out-of-context hooks are delivered through this
     // thread's message loop.
     let hook = unsafe {
+        // DESTROY (0x8001) and SHOW (0x8002) are adjacent, so this range holds just those two.
         SetWinEventHook(
-            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_DESTROY,
             EVENT_OBJECT_SHOW,
             None,
             Some(on_event),

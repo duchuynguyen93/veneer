@@ -394,6 +394,9 @@ impl Backend for WinBackend {
         };
         let off = WindowStyleConfig::default();
         let cfg = cfg.unwrap_or(&off);
+        // Before it is overwritten: with no agent running, turning styling off needs to know
+        // what the windows were styled with.
+        let old = store.load_window_style();
         if let Err(e) = store.save_window_style(cfg) {
             return Outcome::Failed(Reason::error(e.to_string()));
         }
@@ -401,7 +404,7 @@ impl Backend for WinBackend {
             Ok(p) => p,
             Err(e) => return Outcome::Failed(Reason::error(e.to_string())),
         };
-        match crate::agent::set_wanted(&exe, cfg.enabled) {
+        match crate::agent::set_wanted(&exe, cfg.enabled, old.as_ref()) {
             Ok(()) => Outcome::Ok,
             Err(e) => Outcome::Failed(Reason::error(e)),
         }
