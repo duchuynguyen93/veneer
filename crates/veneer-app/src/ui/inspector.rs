@@ -1,12 +1,14 @@
 //! Right-hand inspector: tabs with grouped cards, and the fixed footer.
 
+use gpui_kit::component::input::Input;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use veneer_core::{
     Backdrop, BarEdge, BorderStyle, CaptionStyle, CornerStyle, CursorSpec, CursorStyle,
-    LockCategory, Preset, Rgb, SearchMode, SettingKey, SystemLook, TaskbarAlign, WallpaperSpec,
+    LockCategory, Preset, Rgb, SearchMode, SettingKey, Slot, SystemLook, TaskbarAlign,
+    WallpaperSpec,
 };
 
 use std::sync::Arc;
@@ -1029,6 +1031,8 @@ impl VeneerApp {
                 )),
             self.cursors_card(p, cursor_images, cx),
             self.keep_card(accent, cx),
+            self.schedule_card(accent, cx),
+            self.exclude_card(accent, cx),
             div().flex().flex_row().child(
                 div()
                     .id("reset-preset")
@@ -1217,6 +1221,216 @@ impl VeneerApp {
             }
         }
         card
+    }
+
+    /// "Switch light/dark by time": the agent applies one preset by day and another by night.
+    fn schedule_card(&self, accent: Hsla, cx: &mut Context<Self>) -> Div {
+        let schedule = self.schedule();
+        let mut card = card(&self.tr("card.schedule"))
+            .child(self.settings_switch(
+                "schedule-on",
+                self.tr("sw.schedule"),
+                schedule.enabled,
+                accent,
+                cx,
+                |this, v, cx| this.edit_schedule(cx, |s| s.enabled = v),
+            ))
+            .child(hairline());
+        for (slot, label, field_id) in [
+            (Slot::Light, "ui.schedule.light", "schedule-light"),
+            (Slot::Dark, "ui.schedule.dark", "schedule-dark"),
+        ] {
+            let current = schedule.preset_for(slot);
+            let name = self
+                .presets
+                .iter()
+                .find(|p| p.id == current)
+                .map_or_else(|| self.tr("ui.schedule.choose"), |p| p.name.clone());
+            let open = self.schedule_pick == Some(slot);
+            let input = match slot {
+                Slot::Light => &self.schedule_light_at,
+                Slot::Dark => &self.schedule_dark_at,
+            };
+            let picker = div()
+                .id(field_id)
+                .flex_1()
+                .min_w_0()
+                .h(px(36.))
+                .px(px(12.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .rounded(px(10.))
+                .bg(theme::color(theme::SURFACE_3))
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.85))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_schedule_pick(slot, cx)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.))
+                        .text_color(theme::color(theme::TEXT))
+                        .child(name),
+                )
+                .child(icon(
+                    if open { "x" } else { "chevron-down" },
+                    14.,
+                    theme::color(theme::TEXT_3),
+                ));
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .py(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(theme::color(theme::TEXT))
+                            .child(self.tr(label)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(picker)
+                            .child(div().w(px(84.)).child(Input::new(input))),
+                    )
+                    .when(open, |d| {
+                        d.child(self.preset_list(slot, current, accent, cx))
+                    }),
+            );
+        }
+        card.child(div().pt(px(8.)).child(self.note("ui.schedule.note")))
+    }
+
+    /// The unfolded presets of one schedule slot: built-in, then imported.
+    fn preset_list(&self, slot: Slot, current: &str, accent: Hsla, cx: &mut Context<Self>) -> Div {
+        let tag = match slot {
+            Slot::Light => "light",
+            Slot::Dark => "dark",
+        };
+        div()
+            .flex()
+            .flex_col()
+            .p(px(4.))
+            .rounded(px(10.))
+            .bg(theme::color(theme::SURFACE_3))
+            .children(self.presets.iter().enumerate().map(|(i, p)| {
+                let id = p.id.clone();
+                let chosen = p.id == current;
+                div()
+                    .id((tag, i))
+                    .h(px(32.))
+                    .px(px(8.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::color(theme::BORDER_STRONG)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_schedule_preset(slot, id.clone(), cx)
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .text_color(theme::color(theme::TEXT))
+                            .child(p.name.clone()),
+                    )
+                    .when(chosen, |d| d.child(icon("check", 14., accent)))
+            }))
+    }
+
+    /// "Apps to skip": the programs whose windows the agent never restyles.
+    fn exclude_card(&self, _accent: Hsla, cx: &mut Context<Self>) -> Div {
+        let mut card = card(&self.tr("card.exclude"));
+        if self.settings.window_exclude.is_empty() {
+            card = card.child(
+                div()
+                    .py(px(6.))
+                    .text_size(px(13.))
+                    .text_color(theme::color(theme::TEXT_3))
+                    .child(self.tr("ui.exclude.empty")),
+            );
+        }
+        for (i, name) in self.settings.window_exclude.iter().enumerate() {
+            let remove = name.clone();
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_h(px(34.))
+                    .child(icon("monitor", 14., theme::color(theme::TEXT_3)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .text_color(theme::color(theme::TEXT))
+                            .child(name.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(("exclude-remove", i))
+                            .size(px(28.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::color(theme::SURFACE_3)))
+                            .tooltip(tip(self.tr("ui.exclude.remove")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_exclude(remove.clone(), cx)
+                            }))
+                            .child(icon("x", 14., theme::color(theme::TEXT_2))),
+                    ),
+            );
+        }
+        card.child(
+            div()
+                .pt(px(8.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.exclude_input)),
+                )
+                .child(
+                    div()
+                        .id("exclude-add")
+                        .h(px(32.))
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(8.))
+                        .bg(theme::color(theme::SURFACE_3))
+                        .cursor_pointer()
+                        .text_size(px(13.))
+                        .text_color(theme::color(theme::TEXT))
+                        .hover(|s| s.bg(theme::color(theme::BORDER_STRONG)))
+                        .on_click(cx.listener(|this, _, window, cx| this.add_exclude(window, cx)))
+                        .child(self.tr("ui.exclude.add")),
+                ),
+        )
+        .child(div().pt(px(8.)).child(self.note("ui.exclude.note")))
     }
 
     fn keep_card(&self, accent: Hsla, cx: &mut Context<Self>) -> Div {

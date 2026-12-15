@@ -12,12 +12,14 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use veneer_core::schedule::{LocalTime, active_at, next_switch};
 use veneer_core::window_style::{DwmValues, Prior, resolve, should_style, values_for};
-use veneer_core::{SettingValue, Store, WindowStyleConfig};
+use veneer_core::{Schedule, SettingValue, Slot, Store, WindowStyleConfig, packs, presets};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
@@ -27,11 +29,12 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CHILDID_SELF, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_SHOW, FindWindowW,
-    GetCursorPos, GetMessageW, HICON, IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MSG, OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetCursorPos, GetMessageW, HICON, IDI_APPLICATION, KillTimer, LoadIconW, MF_CHECKED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_TIMECHANGE, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -57,7 +60,14 @@ const WM_TRAY: u32 = 0x8000 + 1; // WM_APP + 1
 const CMD_OPEN: usize = 1;
 const CMD_PAUSE: usize = 2;
 const CMD_QUIT: usize = 3;
+/// Items of the "Theme" submenu are `CMD_THEME + index into the preset list`.
+const CMD_THEME: usize = 100;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Timer id of the next light/dark boundary on the agent's window.
+const SCHEDULE_TIMER: usize = 1;
+/// Added to the wait for a boundary, so the timer never fires a moment before it.
+const TIMER_SLACK_MS: u32 = 1000;
 
 /// Menu texts, already translated.
 #[derive(Clone, Debug)]
@@ -66,6 +76,8 @@ pub struct AgentStrings {
     pub open: String,
     pub pause: String,
     pub quit: String,
+    /// Label of the submenu that lists the presets.
+    pub theme: String,
 }
 
 pub struct AgentOptions {
@@ -122,17 +134,29 @@ fn spawn_detached(exe: &Path, args: &[&str]) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-/// What the app tells the agent (see `Backend::set_window_style`). Turned on: make sure an agent
-/// runs and starts with Windows. Turned off: let the running agent reset the windows and quit,
-/// and stop starting it; with no agent running, do that reset here from `old`, the config the
-/// windows were last styled with.
-pub fn set_wanted(exe: &Path, wanted: bool, old: Option<&WindowStyleConfig>) -> Result<(), String> {
+/// What the app tells the agent. The agent is wanted while window styling is on (`style_on`,
+/// see `Backend::set_window_style`) or the light/dark schedule is (read from `store`). Wanted:
+/// make sure an agent runs and starts with Windows. Not wanted: let the running agent reset
+/// the windows and quit, and stop starting it; with no agent running, do that reset here from
+/// `old`, the config the windows were last styled with.
+pub fn set_wanted(
+    exe: &Path,
+    store: &Store,
+    style_on: bool,
+    old: Option<&WindowStyleConfig>,
+) -> Result<(), String> {
+    let wanted = style_on || schedule_on(store);
     if wanted {
         let command = format!("\"{}\" agent {AUTOSTART_FLAG}", exe.display());
         reg::write_hkcu_raw(RUN_KEY, RUN_VALUE, Some(&SettingValue::Str(command)))
             .map_err(|e| format!("cannot write the Run entry: {}", describe(&e)))?;
         // A fresh agent reads the config itself; a running one is told to.
         if !post_reload() {
+            // Styling went off while only the schedule keeps the agent: the new agent has no
+            // prior values, so the windows are given back here first.
+            if !style_on && let Some(old) = old {
+                reset_orphans(old);
+            }
             spawn_detached(exe, &["agent"]).map_err(|e| format!("cannot start the agent: {e}"))?;
         }
         Ok(())
@@ -147,16 +171,45 @@ pub fn set_wanted(exe: &Path, wanted: bool, old: Option<&WindowStyleConfig>) -> 
     }
 }
 
-/// Called once when the app starts: styling is on but no agent runs (it crashed, was killed, or
-/// the user quit it from the tray), so start one. Without `--autostart`: the user just opened
-/// the app, which is not the "Shift while signing in" case.
+/// For the window after it changed the schedule: [`set_wanted`] with the styling state read
+/// from disk.
+pub fn refresh_wanted(exe: &Path, store: &Store) -> Result<(), String> {
+    let style_on = store.load_window_style().is_some_and(|c| c.enabled);
+    set_wanted(exe, store, style_on, None)
+}
+
+fn schedule_on(store: &Store) -> bool {
+    store
+        .load_settings()
+        .is_ok_and(|s| s.schedule.is_some_and(|sch| sch.enabled))
+}
+
+/// Called once when the app starts: the agent is wanted (styling or a schedule is on) but none
+/// runs (it crashed, was killed, or the user quit it from the tray), so start one. Without
+/// `--autostart`: the user just opened the app, which is not the "Shift while signing in" case.
 pub fn ensure_running(exe: &Path, store: &Store) {
-    if find_agent().is_some() || !store.load_window_style().is_some_and(|c| c.enabled) {
+    if find_agent().is_some() || !store.agent_wanted() {
         return;
     }
     match spawn_detached(exe, &["agent"]) {
-        Ok(()) => log::info!("agent: started again because window styling is on"),
+        Ok(()) => log::info!("agent: started again because styling or the schedule is on"),
         Err(e) => log::warn!("agent: cannot start it: {e}"),
+    }
+}
+
+/// Runs `"<exe>" apply <id> --quiet` with no window. Not waited for: the message loop must keep
+/// going, and the apply takes the Apply mutex itself.
+fn spawn_apply(exe: &Path, id: &str) {
+    let spawned = std::process::Command::new(exe)
+        .args(["apply", id, "--quiet"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match spawned {
+        Ok(_) => log::info!("agent: applying {id}"),
+        Err(e) => log::warn!("agent: cannot apply {id}: {e}"),
     }
 }
 
@@ -227,6 +280,11 @@ struct State {
     refused: HashMap<String, u32>,
     hook: Option<HWINEVENTHOOK>,
     icon: HICON,
+    /// The active light/dark schedule, as of the last reload.
+    schedule: Option<Schedule>,
+    /// What the schedule was last carried out for: the schedule and its slot. A reload with
+    /// the same pair never applies again (the user may have picked another theme since).
+    enforced: Option<(Schedule, Slot)>,
 }
 
 thread_local! {
@@ -369,9 +427,81 @@ impl State {
     /// not reset first, so the window never flashes through the system look.
     fn reload(&mut self) -> bool {
         self.config = self.store.load_window_style();
+        self.schedule = self
+            .store
+            .load_settings()
+            .ok()
+            .and_then(|s| s.schedule)
+            .filter(|s| s.enabled);
         self.exe_cache.clear();
         self.refresh();
-        self.config.as_ref().is_some_and(|c| c.enabled)
+        self.config.as_ref().is_some_and(|c| c.enabled) || self.schedule.is_some()
+    }
+
+    /// Looks at the clock: the preset to apply now (when the slot is one the schedule has not
+    /// been carried out for yet, and that preset is not the applied one) and how long until
+    /// the next boundary.
+    fn schedule_step(&mut self, now: LocalTime) -> (Option<String>, Option<Duration>) {
+        let Some(schedule) = self.schedule.clone().filter(Schedule::is_active) else {
+            self.enforced = None;
+            return (None, None);
+        };
+        let wait = next_switch(&schedule, now);
+        let Some(slot) = active_at(&schedule, now) else {
+            return (None, wait);
+        };
+        let key = (schedule, slot);
+        if self.enforced.as_ref() == Some(&key) {
+            return (None, wait);
+        }
+        let id = key.0.preset_for(slot).to_string();
+        self.enforced = Some(key);
+        let applied = self
+            .store
+            .load_settings()
+            .ok()
+            .and_then(|s| s.applied)
+            .map(|a| a.preset.id);
+        let apply = (!id.is_empty() && applied.as_deref() != Some(id.as_str())).then_some(id);
+        (apply, wait)
+    }
+}
+
+fn local_time() -> LocalTime {
+    // SAFETY: plain FFI, no arguments.
+    let t = unsafe { GetLocalTime() };
+    LocalTime::new(t.wHour as u8, t.wMinute as u8, t.wSecond as u8)
+}
+
+/// Carries the schedule out for the clock now (see `State::schedule_step`) and arms the timer
+/// for the next boundary. Called at start-up, on the timer, after a reload, a clock change and a
+/// resume from sleep.
+fn schedule_tick(hwnd: HWND) {
+    let Some((apply, wait, exe)) = with_state(|s| {
+        let (apply, wait) = s.schedule_step(local_time());
+        (apply, wait, s.exe.clone())
+    }) else {
+        return;
+    };
+    if let Some(id) = apply {
+        spawn_apply(&exe, &id);
+    }
+    // SAFETY: plain FFI on our own window; setting a timer with an id that exists replaces it.
+    unsafe {
+        match wait {
+            Some(wait) => {
+                let ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX - TIMER_SLACK_MS);
+                SetTimer(
+                    Some(hwnd),
+                    SCHEDULE_TIMER,
+                    ms.saturating_add(TIMER_SLACK_MS),
+                    None,
+                );
+            }
+            None => {
+                let _ = KillTimer(Some(hwnd), SCHEDULE_TIMER);
+            }
+        }
     }
 }
 
@@ -428,18 +558,43 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 fn tray_menu(hwnd: HWND) {
-    let Some((strings, paused)) = with_state(|s| (s.strings.clone(), s.paused)) else {
+    let Some((strings, paused, store)) =
+        with_state(|s| (s.strings.clone(), s.paused, s.store.clone()))
+    else {
         return;
     };
-    // SAFETY: plain FFI; the menu is destroyed before returning and the strings outlive it.
+    // Built-in presets, then the imported ones, as the window lists them.
+    let mut themes = presets::builtin();
+    themes.extend(packs::list_imported(&store));
+    let applied = store
+        .load_settings()
+        .ok()
+        .and_then(|s| s.applied)
+        .map(|a| a.preset.id);
+    // SAFETY: plain FFI; the menu (and the submenu it owns) is destroyed before returning and
+    // the strings outlive it.
     let command = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        let (open, pause, quit) = (
+        let (open, pause, quit, theme) = (
             wide(&strings.open),
             wide(&strings.pause),
             wide(&strings.quit),
+            wide(&strings.theme),
         );
+        let names: Vec<Vec<u16>> = themes.iter().map(|p| wide(&p.name)).collect();
         let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, PCWSTR(open.as_ptr()));
+        if let Ok(sub) = CreatePopupMenu() {
+            for (i, (p, name)) in themes.iter().zip(&names).enumerate() {
+                let flags = if applied.as_deref() == Some(p.id.as_str()) {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                let _ = AppendMenuW(sub, flags, CMD_THEME + i, PCWSTR(name.as_ptr()));
+            }
+            // The submenu handle goes in as the item id; `DestroyMenu(menu)` destroys it too.
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(theme.as_ptr()));
+        }
         let pause_flags = if paused {
             MF_STRING | MF_CHECKED
         } else {
@@ -469,6 +624,12 @@ fn tray_menu(hwnd: HWND) {
         CMD_OPEN => open_app(),
         CMD_PAUSE => toggle_pause(),
         CMD_QUIT => quit(hwnd),
+        n if n >= CMD_THEME => {
+            if let (Some(p), Some(exe)) = (themes.get(n - CMD_THEME), with_state(|s| s.exe.clone()))
+            {
+                spawn_apply(&exe, &p.id);
+            }
+        }
         _ => {}
     }
 }
@@ -502,6 +663,8 @@ fn quit(hwnd: HWND) {
         }
     });
     remove_tray(hwnd);
+    // SAFETY: plain FFI on our own window; failing only means there was no timer.
+    let _ = unsafe { KillTimer(Some(hwnd), SCHEDULE_TIMER) };
     // SAFETY: destroying our own window from its own thread; WM_DESTROY ends the loop.
     let _ = unsafe { DestroyWindow(hwnd) };
 }
@@ -534,8 +697,10 @@ unsafe extern "system" fn on_event(
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == msg_reload() {
         if with_state(State::reload) == Some(false) {
-            log::info!("agent: window styling is off, exiting");
+            log::info!("agent: nothing to do any more, exiting");
             quit(hwnd);
+        } else {
+            schedule_tick(hwnd);
         }
         return LRESULT(0);
     }
@@ -549,6 +714,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return LRESULT(0);
     }
     match msg {
+        WM_TIMER if wp.0 == SCHEDULE_TIMER => {
+            schedule_tick(hwnd);
+            LRESULT(0)
+        }
+        // The clock was set, or the PC woke up: a boundary may have passed unnoticed.
+        WM_TIMECHANGE => {
+            schedule_tick(hwnd);
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC {
+                schedule_tick(hwnd);
+            }
+            LRESULT(1)
+        }
         WM_TRAY => {
             match lp.0 as u32 {
                 WM_RBUTTONUP => tray_menu(hwnd),
@@ -622,6 +802,8 @@ pub fn run(opts: AgentOptions) -> i32 {
             refused: HashMap::new(),
             hook: None,
             icon: load_icon(),
+            schedule: None,
+            enforced: None,
         });
     });
 
@@ -678,8 +860,11 @@ pub fn run(opts: AgentOptions) -> i32 {
     with_state(|s| s.hook = (!hook.0.is_null()).then_some(hook));
     log::info!("agent: started");
     if with_state(State::reload) == Some(false) {
-        log::info!("agent: window styling is off, exiting");
+        log::info!("agent: nothing to do, exiting");
         quit(hwnd);
+    } else {
+        // The right preset for this time of day, if a schedule is on.
+        schedule_tick(hwnd);
     }
 
     let mut msg = MSG::default();

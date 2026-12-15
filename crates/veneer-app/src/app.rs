@@ -6,14 +6,15 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::*;
 use veneer_core::packs::{self, PackError, PackMeta, PackWarning};
 use veneer_core::{
     ApplyItem, ApplyItemKind, ApplyOptions, ApplyReport, Backend, BackendWorker, BarEdge, BarSpec,
     Capabilities, CoreError, CursorSpec, LockCategory, MockBackend, Outcome, PlannedChange, Preset,
-    PresetOverride, Reason, Settings, Store, WallpaperSpec, palette, presets, report_took_effect,
+    PresetOverride, Reason, Schedule, Settings, Slot, Store, ThemeMode, WallpaperSpec, palette,
+    presets, report_took_effect,
 };
 
 use crate::i18n::{Lang, t, tf};
@@ -273,6 +274,13 @@ pub struct VeneerApp {
     /// Folded cards of controls that do not do anything yet: Veneer Bar, dock and widgets.
     pub bar_soon_open: bool,
     pub dock_soon_open: bool,
+    /// The two time fields of the schedule card and the field of the exclude card. They live
+    /// in the inspector, so the window treats them like the dialogs' fields (`typing`).
+    pub schedule_light_at: Entity<InputState>,
+    pub schedule_dark_at: Entity<InputState>,
+    pub exclude_input: Entity<InputState>,
+    /// The preset list of this schedule slot is unfolded.
+    pub schedule_pick: Option<Slot>,
 }
 
 /// Restore the original look; what was applied is forgotten once everything went back.
@@ -336,6 +344,15 @@ impl VeneerApp {
             .and_then(Lang::from_code)
             .unwrap_or_else(Lang::detect);
 
+        let schedule_now = settings.schedule.clone().unwrap_or_default();
+        let time_field = |text: String, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| InputState::new(window, cx).default_value(text))
+        };
+        let schedule_light_at = time_field(schedule_now.light_at, window, cx);
+        let schedule_dark_at = time_field(schedule_now.dark_at, window, cx);
+        let exclude_hint = t(lang, "ui.exclude.hint").into_owned();
+        let exclude_input = cx.new(|cx| InputState::new(window, cx).placeholder(exclude_hint));
+
         let mut this = VeneerApp {
             presets,
             builtin_len,
@@ -377,6 +394,10 @@ impl VeneerApp {
             crash,
             bar_soon_open: false,
             dock_soon_open: false,
+            schedule_light_at: schedule_light_at.clone(),
+            schedule_dark_at: schedule_dark_at.clone(),
+            exclude_input: exclude_input.clone(),
+            schedule_pick: None,
         };
         keys::bind(cx);
         window.focus(&this.focus, cx);
@@ -390,6 +411,33 @@ impl VeneerApp {
             this._subs.push(sub);
             this.sliders.push((knob, state));
         }
+        // A time is saved when the user leaves the field or presses Enter; a text that is not a
+        // time goes back to the saved one.
+        for (slot, input) in [
+            (Slot::Light, schedule_light_at),
+            (Slot::Dark, schedule_dark_at),
+        ] {
+            let sub = cx.subscribe_in(
+                &input,
+                window,
+                move |this, _, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                        this.commit_schedule_time(slot, window, cx);
+                    }
+                },
+            );
+            this._subs.push(sub);
+        }
+        let sub = cx.subscribe_in(
+            &exclude_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.add_exclude(window, cx);
+                }
+            },
+        );
+        this._subs.push(sub);
         theme::apply(cx, initial.look.accent);
         this.generate_previews(cx);
         this.generate_custom_previews(cx);
@@ -473,12 +521,13 @@ impl VeneerApp {
         }
     }
 
-    /// Takes `applied` and `previous` from disk (they are written by jobs and by the CLI, not by
-    /// this window).
+    /// Takes `applied`, `previous` and the exclude list from disk (they are written by jobs and
+    /// by the CLI, not by this window's settings saves).
     fn sync_applied(&mut self) {
         if let Ok(disk) = self.store.load_settings() {
             self.settings.applied = disk.applied;
             self.settings.previous = disk.previous;
+            self.settings.window_exclude = disk.window_exclude;
         }
     }
 
@@ -496,12 +545,14 @@ impl VeneerApp {
                         let before = (
                             this.settings.applied.clone(),
                             this.settings.previous.clone(),
+                            this.settings.window_exclude.clone(),
                         );
                         this.sync_applied();
                         if before
                             != (
                                 this.settings.applied.clone(),
                                 this.settings.previous.clone(),
+                                this.settings.window_exclude.clone(),
                             )
                         {
                             this.has_snapshot = this.store.snapshot_exists();
@@ -1368,6 +1419,137 @@ impl VeneerApp {
         cx.notify();
     }
 
+    // ---- light/dark schedule and the apps the agent leaves alone ----------------------------
+
+    /// The schedule as shown: the saved one, or a fresh one (a light and a dark built-in preset).
+    pub fn schedule(&self) -> Schedule {
+        self.settings.schedule.clone().unwrap_or_else(|| {
+            let pick = |mode| {
+                self.presets
+                    .iter()
+                    .find(|p| p.look.apps_mode == mode)
+                    .or(self.presets.first())
+                    .map(|p| p.id.clone())
+                    .unwrap_or_default()
+            };
+            Schedule {
+                light: pick(ThemeMode::Light),
+                dark: pick(ThemeMode::Dark),
+                ..Schedule::default()
+            }
+        })
+    }
+
+    /// Saves the changed schedule and tells the agent (starts it, or lets it go).
+    pub fn edit_schedule(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Schedule)) {
+        let mut schedule = self.schedule();
+        f(&mut schedule);
+        self.settings.schedule = Some(schedule);
+        self.save_settings();
+        #[cfg(windows)]
+        if let Ok(exe) = std::env::current_exe()
+            && let Err(e) = veneer_win::agent::refresh_wanted(&exe, &self.store)
+        {
+            log::warn!("cannot update the agent for the schedule: {e}");
+        }
+        cx.notify();
+    }
+
+    pub fn set_schedule_preset(&mut self, slot: Slot, id: String, cx: &mut Context<Self>) {
+        self.schedule_pick = None;
+        self.edit_schedule(cx, |s| match slot {
+            Slot::Light => s.light = id,
+            Slot::Dark => s.dark = id,
+        });
+    }
+
+    pub fn toggle_schedule_pick(&mut self, slot: Slot, cx: &mut Context<Self>) {
+        self.schedule_pick = (self.schedule_pick != Some(slot)).then_some(slot);
+        cx.notify();
+    }
+
+    /// A text field of the inspector has the keyboard: Enter, the arrows and 1/2/3 are for it.
+    pub fn inspector_typing(&self, window: &Window, cx: &App) -> bool {
+        [
+            &self.schedule_light_at,
+            &self.schedule_dark_at,
+            &self.exclude_input,
+        ]
+        .into_iter()
+        .any(|i| i.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    /// The text of a time field.
+    pub fn schedule_time_text(&self, slot: Slot, cx: &App) -> String {
+        match slot {
+            Slot::Light => self.schedule_light_at.read(cx).value().to_string(),
+            Slot::Dark => self.schedule_dark_at.read(cx).value().to_string(),
+        }
+    }
+
+    /// Saves the field's time when it is valid; otherwise puts the saved time back.
+    fn commit_schedule_time(&mut self, slot: Slot, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.schedule_time_text(slot, cx);
+        let saved = self.schedule();
+        let saved_text = match slot {
+            Slot::Light => saved.light_at,
+            Slot::Dark => saved.dark_at,
+        };
+        let input = match slot {
+            Slot::Light => self.schedule_light_at.clone(),
+            Slot::Dark => self.schedule_dark_at.clone(),
+        };
+        // The field always ends up showing the saved time, in its `HH:MM` form.
+        let shown = match veneer_core::schedule::normalize_hhmm(&text) {
+            Some(time) if time != saved_text => {
+                self.edit_schedule(cx, |s| match slot {
+                    Slot::Light => s.light_at = time.clone(),
+                    Slot::Dark => s.dark_at = time.clone(),
+                });
+                time
+            }
+            Some(time) => time,
+            None => saved_text,
+        };
+        if shown != text {
+            input.update(cx, |i, cx| i.set_value(shown, window, cx));
+        }
+    }
+
+    /// Writes the exclude list (a read-modify-write on the files, not `save_settings`, which
+    /// keeps the list on disk) and has the agent read it again.
+    fn edit_exclude(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Vec<String>)) {
+        match self.store.update_window_exclude(f) {
+            Ok(list) => {
+                self.settings.window_exclude = list;
+                self.settings_mtime = self.store.settings_mtime();
+                #[cfg(windows)]
+                veneer_win::agent::post_reload();
+            }
+            Err(e) => log::warn!("cannot save the exclude list: {e}"),
+        }
+        cx.notify();
+    }
+
+    /// "Add" of the exclude card: the field's text, as a file name like `veneer exclude add`.
+    pub fn add_exclude(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = veneer_core::window_style::exe_key(&self.exclude_input.read(cx).value());
+        if name.is_empty() {
+            return;
+        }
+        self.exclude_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.edit_exclude(cx, |list| {
+            if !list.contains(&name) {
+                list.push(name);
+            }
+        });
+    }
+
+    pub fn remove_exclude(&mut self, name: String, cx: &mut Context<Self>) {
+        self.edit_exclude(cx, |list| list.retain(|e| *e != name));
+    }
+
     pub fn dismiss_lost(&mut self, cx: &mut Context<Self>) {
         self.snapshot_lost = false;
         cx.notify();
@@ -1793,6 +1975,10 @@ impl VeneerApp {
                                     _ => CursorSpec::Keep,
                                 }
                             });
+                        }
+                        "pick" => {
+                            let slot = if arg == "dark" { Slot::Dark } else { Slot::Light };
+                            this.toggle_schedule_pick(slot, cx);
                         }
                         "pack-delete" => this.ask_delete(this.selected, cx),
                         "pack-export" => this.open_export(window, cx),

@@ -404,7 +404,7 @@ impl Backend for WinBackend {
             Ok(p) => p,
             Err(e) => return Outcome::Failed(Reason::error(e.to_string())),
         };
-        match crate::agent::set_wanted(&exe, cfg.enabled, old.as_ref()) {
+        match crate::agent::set_wanted(&exe, store, cfg.enabled, old.as_ref()) {
             Ok(()) => Outcome::Ok,
             Err(e) => Outcome::Failed(Reason::error(e)),
         }

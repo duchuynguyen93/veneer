@@ -13,10 +13,11 @@ const USAGE: &str = "Veneer: one-click Windows 11 theming
 
 Usage:
   veneer                         open the window
-  veneer apply <preset-id> [--force]
+  veneer apply <preset-id> [--force] [--quiet]
                                  apply a preset (with your saved tweaks and Keep-mine choices);
                                  --force takes the current look as the original if the record
-                                 of the original look was lost
+                                 of the original look was lost; --quiet prints nothing (the
+                                 exit code tells), as the tray agent runs it
   veneer restore                 put the PC back as it was before Veneer
   veneer reset                   reset to the Windows default look
   veneer status                  Windows build, snapshot, marker, selected preset
@@ -68,15 +69,19 @@ pub fn report_lines(report: &ApplyReport) -> Vec<String> {
     lines
 }
 
-fn finish(report: &ApplyReport) -> i32 {
-    for line in report_lines(report) {
-        println!("{line}");
+fn finish(report: &ApplyReport, quiet: bool) -> i32 {
+    if !quiet {
+        for line in report_lines(report) {
+            println!("{line}");
+        }
     }
     i32::from(report.has_failures())
 }
 
-fn error(e: &CoreError) -> i32 {
-    eprintln!("error: {e}");
+fn error(e: &CoreError, quiet: bool) -> i32 {
+    if !quiet {
+        eprintln!("error: {e}");
+    }
     2
 }
 
@@ -94,6 +99,8 @@ pub fn run(args: &[String]) -> i32 {
         return 2;
     }
     let store = open_store();
+    // `apply --quiet`: no console output at all, only the exit code.
+    let quiet = command == "apply" && args.iter().any(|a| a == "--quiet");
     match command {
         "import" => return import(args, &store),
         "export" => return export(args, &store),
@@ -110,11 +117,15 @@ pub fn run(args: &[String]) -> i32 {
     // after high contrast was switched on.
     if command == "apply" {
         if !caps.supported() {
-            eprintln!("{}", text("ui.banner.unsupported"));
+            if !quiet {
+                eprintln!("{}", text("ui.banner.unsupported"));
+            }
             return 2;
         }
         if caps.high_contrast {
-            eprintln!("{}", text("ui.banner.contrast"));
+            if !quiet {
+                eprintln!("{}", text("ui.banner.contrast"));
+            }
             return 2;
         }
     }
@@ -122,12 +133,14 @@ pub fn run(args: &[String]) -> i32 {
     let _lock = match veneer_win::apply_lock::acquire(veneer_win::apply_lock::DEFAULT_WAIT) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("error: {e}");
+            if !quiet {
+                eprintln!("error: {e}");
+            }
             return 2;
         }
     };
     let result = match command {
-        "apply" => apply(args, &store, backend.as_mut()),
+        "apply" => apply(args, &store, backend.as_mut(), quiet),
         "restore" => match veneer_core::restore_original(backend.as_mut(), &store) {
             Ok(Some(r)) => {
                 if !r.has_failures() {
@@ -148,15 +161,17 @@ pub fn run(args: &[String]) -> i32 {
         }),
     };
     match result {
-        Ok(report) => finish(&report),
+        Ok(report) => finish(&report, quiet),
         Err(CoreError::SnapshotLost) => {
-            eprintln!(
-                "error: the record of your original look is gone. Run `veneer reset` to go to the \
-                 Windows default, or add --force to take the current look as the original."
-            );
+            if !quiet {
+                eprintln!(
+                    "error: the record of your original look is gone. Run `veneer reset` to go to \
+                     the Windows default, or add --force to take the current look as the original."
+                );
+            }
             2
         }
-        Err(e) => error(&e),
+        Err(e) => error(&e, quiet),
     }
 }
 
@@ -164,16 +179,21 @@ fn apply(
     args: &[String],
     store: &Store,
     backend: &mut dyn Backend,
+    quiet: bool,
 ) -> Result<ApplyReport, CoreError> {
     let force = args.iter().any(|a| a == "--force");
     let Some(id) = args.iter().skip(1).find(|a| !a.starts_with("--")) else {
-        eprintln!("usage: veneer apply <preset-id> [--force]");
+        if !quiet {
+            eprintln!("usage: veneer apply <preset-id> [--force] [--quiet]");
+        }
         std::process::exit(2);
     };
     let presets = all_presets(store);
     let Some(base) = presets.iter().find(|p| &p.id == id) else {
-        let ids: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
-        eprintln!("no preset {id:?}; choose one of: {}", ids.join(", "));
+        if !quiet {
+            let ids: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+            eprintln!("no preset {id:?}; choose one of: {}", ids.join(", "));
+        }
         std::process::exit(2);
     };
     let settings = store.load_settings().unwrap_or_default();
@@ -189,6 +209,7 @@ fn apply(
     };
     if veneer_core::report_took_effect(&report)
         && let Err(e) = store.record_applied(&preset)
+        && !quiet
     {
         eprintln!("warning: cannot record the applied preset: {e}");
     }
@@ -221,6 +242,7 @@ fn agent(args: &[String], store: &Store) -> i32 {
             open: tr("agent.open"),
             pause: tr("agent.pause"),
             quit: tr("agent.quit"),
+            theme: tr("agent.theme"),
         },
         autostart: args.iter().any(|a| a == "--autostart"),
     })

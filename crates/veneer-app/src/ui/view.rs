@@ -1118,7 +1118,9 @@ impl Render for VeneerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = theme::ui_accent_color(self.effective(self.selected).look.accent);
         // Keys need a focused view under the root. A closed text field takes its focus with it.
-        let typing = self.export_author.is_some() || self.save_name.is_some();
+        let typing = self.export_author.is_some()
+            || self.save_name.is_some()
+            || self.inspector_typing(window, cx);
         if !typing && !self.focus.contains_focused(window, cx) {
             window.focus(&self.focus, cx);
         }
