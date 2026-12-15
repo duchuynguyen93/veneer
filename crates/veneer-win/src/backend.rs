@@ -21,6 +21,8 @@ pub struct WinBackend {
     desktop: Result<Desktop, String>,
     _com: ComGuard,
     caps: Option<Capabilities>,
+    /// `caps` plus the keys a test write found protected.
+    apply_caps: Option<Capabilities>,
     /// Where the window-style config for the agent is written; without it window styling is
     /// reported as skipped.
     store: Option<Store>,
@@ -36,6 +38,7 @@ impl WinBackend {
             desktop,
             _com: com,
             caps: None,
+            apply_caps: None,
             store: None,
         }
     }
@@ -353,6 +356,31 @@ impl Backend for WinBackend {
             protected: self.probe_protected(),
         };
         self.caps = Some(caps.clone());
+        caps
+    }
+
+    fn apply_capabilities(&mut self) -> Capabilities {
+        if let Some(c) = &self.apply_caps {
+            return c.clone();
+        }
+        let mut caps = self.capabilities();
+        let defaults: std::collections::BTreeMap<_, _> =
+            look_values(&SystemLook::windows_default())
+                .into_iter()
+                .collect();
+        for key in ALL_KEYS {
+            if caps.protected.contains(&key) {
+                continue;
+            }
+            if let Loc::Reg(path, name) = reg::loc(key)
+                && let Some(dummy) = defaults.get(&key)
+                && let Err(e) = reg::probe_write(path, name, dummy)
+                && reg::code(&e) == ACCESS_DENIED
+            {
+                caps.protected.insert(key);
+            }
+        }
+        self.apply_caps = Some(caps.clone());
         caps
     }
 

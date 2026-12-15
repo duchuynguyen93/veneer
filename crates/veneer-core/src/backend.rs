@@ -290,6 +290,11 @@ pub trait Backend {
     /// Connected displays; empty when unknown (the engine then renders 2560x1440).
     fn monitors(&self) -> Vec<MonitorInfo>;
     fn capabilities(&mut self) -> Capabilities;
+    /// Like [`Backend::capabilities`], but may spend more effort finding protected keys (the
+    /// real backend test-writes each value). Called when preparing an Apply, never on start-up.
+    fn apply_capabilities(&mut self) -> Capabilities {
+        self.capabilities()
+    }
     fn restart_explorer(&mut self) -> Result<(), BackendError>;
     /// Hands the window-style settings to the background agent (and starts or stops it);
     /// `None` turns window styling off. Not part of the snapshot: the Windows default is "no

@@ -566,7 +566,7 @@ fn apply_look(
         Mode::Reset => (BTreeSet::new(), true),
         _ => (opts.locked.clone(), opts.replace_slideshow),
     };
-    let caps = backend.capabilities();
+    let caps = backend.apply_capabilities();
     // Reset has to work whatever state the snapshot file is in. A snapshot from a newer Veneer
     // is then treated as absent and left alone: nothing is captured, so it is never replaced.
     let (snap, snap_blocked) = match store.original_snapshot() {

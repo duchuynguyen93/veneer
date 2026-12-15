@@ -201,3 +201,19 @@ pub fn probe_open_for_write(path: &str) -> Result<(), Error> {
         Err(e) => Err(e),
     }
 }
+
+/// Tries to write the value back as it is (an absent value gets `dummy` written and is deleted
+/// at once; `dummy` is the Windows default so nothing flickers). Returns the error when Windows
+/// refuses. Catches protection at the value level (UCPD), which opening the key does not. Writes
+/// to the registry, so only used when preparing an Apply.
+pub fn probe_write(path: &str, name: &str, dummy: &SettingValue) -> Result<(), Error> {
+    match read_hkcu(path, name) {
+        Captured::Value(v) => write_hkcu_raw(path, name, Some(&v)),
+        Captured::Absent => {
+            write_hkcu_raw(path, name, Some(&dummy.clone().normalized()))?;
+            write_hkcu_raw(path, name, None)
+        }
+        // Not readable, so not safe to overwrite; leave it to the real write to fail.
+        Captured::Unreadable(_) => Ok(()),
+    }
+}
