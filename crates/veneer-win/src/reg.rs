@@ -187,9 +187,25 @@ pub fn write_hkcu(
         .map_err(|e| BackendError::Write(format!("{path}\\{name}: {}", describe(&e))))
 }
 
+/// `KEY_SET_VALUE`.
+const KEY_SET_VALUE: u32 = 0x0002;
+
+/// Whether Windows lets us set values under `HKCU\path`, found by opening the key for that
+/// access and nothing more: no value is written or deleted, so it is safe on every start.
+/// Returns the error when Windows refuses; used to find protected keys. A key that does not
+/// exist yet counts as writable (the real write creates it and reports a failure then).
+pub fn probe_open_for_write(path: &str) -> Result<(), Error> {
+    match CURRENT_USER.options().access(KEY_SET_VALUE).open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if is_not_found(&e) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Tries to write the value back as it is (an absent value gets `dummy` written and is deleted
-/// at once; `dummy` is the Windows default so nothing flickers).
-/// Returns the error when Windows refuses; used to find protected keys.
+/// at once; `dummy` is the Windows default so nothing flickers). Returns the error when Windows
+/// refuses. Catches protection at the value level (UCPD), which opening the key does not. Writes
+/// to the registry, so only used when preparing an Apply.
 pub fn probe_write(path: &str, name: &str, dummy: &SettingValue) -> Result<(), Error> {
     match read_hkcu(path, name) {
         Captured::Value(v) => write_hkcu_raw(path, name, Some(&v)),

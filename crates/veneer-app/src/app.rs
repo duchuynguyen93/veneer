@@ -400,7 +400,8 @@ impl VeneerApp {
     }
 
     fn save_settings(&self) {
-        if let Err(e) = self.store.save_settings(&self.settings) {
+        // The exclude list belongs to `veneer exclude`; keep whatever is on disk.
+        if let Err(e) = self.store.save_settings_keep_exclude(&self.settings) {
             log::warn!("cannot save settings: {e}");
         }
     }
@@ -1016,7 +1017,12 @@ impl VeneerApp {
     }
 
     fn apply_options(&self) -> ApplyOptions {
-        crate::cli::options(&self.settings)
+        let mut settings = self.settings.clone();
+        // Not owned by the GUI, so our copy may be stale (see `save_settings`).
+        if let Ok(disk) = self.store.load_settings() {
+            settings.window_exclude = disk.window_exclude;
+        }
+        crate::cli::options(&settings)
     }
 
     pub fn restore(&mut self, cx: &mut Context<Self>) {

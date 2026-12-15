@@ -241,6 +241,17 @@ pub enum WallpaperKind {
     Unknown,
 }
 
+/// What a slideshow was made of, so Restore can switch it back on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlideshowOriginal {
+    /// File system paths of the folder(s) or pictures the slideshow draws from.
+    pub paths: Vec<String>,
+    /// `DESKTOP_SLIDESHOW_OPTIONS` bits.
+    pub options: u32,
+    /// Milliseconds between pictures.
+    pub tick_ms: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WallpaperOriginal {
     pub kind: WallpaperKind,
@@ -252,6 +263,10 @@ pub struct WallpaperOriginal {
     /// `DESKTOP_WALLPAPER_POSITION` (fill, fit, ...) at capture time.
     #[serde(default)]
     pub position: Option<u32>,
+    /// The slideshow's sources, for `WallpaperKind::Slideshow`. Missing in snapshots from
+    /// before M1.55 (Restore then cannot bring the slideshow back).
+    #[serde(default)]
+    pub slideshow: Option<SlideshowOriginal>,
 }
 
 /// Where one restored wallpaper goes: a monitor (`None` = all) and the file to use.

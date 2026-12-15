@@ -110,6 +110,7 @@
 "reason.protected" = "Windows không cho đổi cài đặt này"
 "reason.snapshot_lost" = "bản ghi giao diện gốc đã mất, không lưu gì thêm"
 "reason.wallpaper_slideshow" = "hình nền đang là trình chiếu hoặc Spotlight, giữ nguyên"
+"reason.wallpaper_restore_manual" = "không tự bật lại được trình chiếu hoặc Spotlight: bật lại trong Cài đặt > Cá nhân hoá > Nền"
 
 "ui.banner.unsupported" = "Veneer cần Windows 11 (bản dựng 22000 trở lên)"
 "ui.banner.contrast" = "Đang bật độ tương phản cao — Veneer không đụng tới màu của bạn"
@@ -195,7 +196,7 @@
 "pack.field.name" = "tên"
 "pack.field.tagline" = "dòng giới thiệu"
 "pack.reason.too_long" = "quá dài"
-"pack.reason.control_chars" = "có ký tự điều khiển"
+"pack.reason.control_chars" = "có ký tự điều khiển hoặc ký tự ẩn"
 "pack.reason.empty" = "đang trống"
 "pack.warn.skipped_entry" = "Bỏ qua tệp {name} trong theme."
 "pack.warn.duplicate_entry" = "Bỏ qua tệp thứ hai trùng tên {name}."

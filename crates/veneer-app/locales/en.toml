@@ -110,6 +110,7 @@
 "reason.protected" = "Windows blocks changing this setting"
 "reason.snapshot_lost" = "the record of your original look is gone, nothing was saved"
 "reason.wallpaper_slideshow" = "your wallpaper is a slideshow or Spotlight, kept as is"
+"reason.wallpaper_restore_manual" = "could not switch the slideshow or Spotlight back on: turn it on again in Settings > Personalization > Background"
 
 "ui.banner.unsupported" = "Veneer needs Windows 11 (build 22000+)"
 "ui.banner.contrast" = "High contrast is on — Veneer leaves your colours alone"
@@ -195,7 +196,7 @@
 "pack.field.name" = "name"
 "pack.field.tagline" = "tagline"
 "pack.reason.too_long" = "is too long"
-"pack.reason.control_chars" = "contains control characters"
+"pack.reason.control_chars" = "contains control or invisible characters"
 "pack.reason.empty" = "is empty"
 "pack.warn.skipped_entry" = "Ignored the file {name} inside the theme."
 "pack.warn.duplicate_entry" = "Ignored a second file named {name}."

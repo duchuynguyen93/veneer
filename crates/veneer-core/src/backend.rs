@@ -8,7 +8,8 @@ use crate::accent::{accent_palette, palette_bytes, to_abgr, to_argb};
 use crate::error::BackendError;
 use crate::model::{SearchMode, SystemLook, TaskbarAlign, ThemeMode};
 use crate::snapshot::{
-    Captured, SettingKey, SettingValue, Snapshot, WallpaperKind, WallpaperOriginal,
+    Captured, SettingKey, SettingValue, SlideshowOriginal, Snapshot, WallpaperKind,
+    WallpaperOriginal,
 };
 use crate::window_style::WindowStyleConfig;
 
@@ -35,6 +36,9 @@ impl Reason {
     pub const SNAPSHOT_LOST: &'static str = "reason.snapshot_lost";
     /// The wallpaper is a slideshow or Spotlight and the user did not ask to replace it.
     pub const WALLPAPER_SLIDESHOW: &'static str = "reason.wallpaper_slideshow";
+    /// The original wallpaper (Spotlight, or a slideshow whose sources were not recorded) cannot
+    /// be put back by Veneer; the user switches it on again in Settings.
+    pub const WALLPAPER_RESTORE_MANUAL: &'static str = "reason.wallpaper_restore_manual";
     /// Windows high contrast is on: it owns the cursors.
     pub const HIGH_CONTRAST: &'static str = "reason.high_contrast";
 
@@ -286,6 +290,11 @@ pub trait Backend {
     /// Connected displays; empty when unknown (the engine then renders 2560x1440).
     fn monitors(&self) -> Vec<MonitorInfo>;
     fn capabilities(&mut self) -> Capabilities;
+    /// Like [`Backend::capabilities`], but may spend more effort finding protected keys (the
+    /// real backend test-writes each value). Called when preparing an Apply, never on start-up.
+    fn apply_capabilities(&mut self) -> Capabilities {
+        self.capabilities()
+    }
     fn restart_explorer(&mut self) -> Result<(), BackendError>;
     /// Hands the window-style settings to the background agent (and starts or stops it);
     /// `None` turns window styling off. Not part of the snapshot: the Windows default is "no
@@ -428,6 +437,22 @@ impl MockBackend {
             per_monitor: Vec::new(),
             per_monitor_backup: Vec::new(),
             position: None,
+            slideshow: None,
+        });
+    }
+
+    /// Pretends the desktop is a slideshow drawing from `paths`.
+    pub fn set_wallpaper_slideshow(&mut self, paths: &[&str]) {
+        self.state.wallpaper = Captured::Value(WallpaperOriginal {
+            kind: WallpaperKind::Slideshow,
+            per_monitor: Vec::new(),
+            per_monitor_backup: Vec::new(),
+            position: None,
+            slideshow: Some(SlideshowOriginal {
+                paths: paths.iter().map(|p| (*p).to_string()).collect(),
+                options: 0,
+                tick_ms: 600_000,
+            }),
         });
     }
 
@@ -438,6 +463,7 @@ impl MockBackend {
             per_monitor: Vec::new(),
             per_monitor_backup: Vec::new(),
             position: None,
+            slideshow: None,
         });
     }
 
@@ -505,6 +531,21 @@ impl Backend for MockBackend {
     }
 
     fn restore_wallpaper(&mut self, original: &WallpaperOriginal) -> Outcome {
+        match &original.kind {
+            WallpaperKind::Slideshow
+                if original
+                    .slideshow
+                    .as_ref()
+                    .is_some_and(|s| !s.paths.is_empty()) =>
+            {
+                self.state.wallpaper = Captured::Value(original.clone());
+                return Outcome::Ok;
+            }
+            WallpaperKind::Slideshow | WallpaperKind::Spotlight | WallpaperKind::Unknown => {
+                return Outcome::Skipped(Reason::new(Reason::WALLPAPER_RESTORE_MANUAL));
+            }
+            _ => {}
+        }
         let mut restored = original.clone();
         if let WallpaperKind::Picture { path, backup_copy } = &mut restored.kind {
             // Prefer the original file; fall back to our copy if it has gone.

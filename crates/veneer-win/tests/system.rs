@@ -68,7 +68,7 @@ fn round_trip(look: &SystemLook, change: impl FnOnce(&mut WinBackend, &Store) ->
         eprintln!("skipped: Veneer has already changed this PC (marker set); not touching it");
         return;
     }
-    let caps = backend.capabilities();
+    let caps = backend.apply_capabilities();
     eprintln!(
         "build {} ubr {} {:?}, high contrast {}, protected {:?}",
         caps.build, caps.ubr, caps.display_version, caps.high_contrast, caps.protected
