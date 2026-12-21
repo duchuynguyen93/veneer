@@ -93,6 +93,7 @@ Model (`ShellSpec.bar`): `edge` (bottom/top/left/right), `thickness` px 28–96,
 - Thử thuộc tính DWM áp lên cửa sổ app khác (corner preference, border/caption color) qua agent — có thể cho
   góc vuông Retro 95, viền neon Overclock mà không chèn DLL.
 - Veneer Bar v1: không khay, không jump list; tách thanh trên đỉnh (M) và dock (L); né game toàn màn hình.
+  Thứ tự chốt 2026-12-21: thanh trên đỉnh trước (M4a), dock đáy sau spike M2 (M4b). Xem "Bài học từ Seelen UI".
 - Kiểm Windows 11 thật: thử runner `windows-11-arm` của GitHub và VM Win11 ARM trên Mac.
 
 ## Mốc
@@ -110,13 +111,42 @@ Model (`ShellSpec.bar`): `edge` (bottom/top/left/right), `thickness` px 28–96,
 - **M2.5** — hình nền động (kiểu DeskScapes): shader GPUI vẽ sau icon desktop (cửa sổ con của WorkerW),
   tự dừng khi có app toàn màn hình / chạy pin.
 - **M3** — widget desktop (đồng hồ, lịch, CPU/GPU/RAM, nhạc đang phát) chạy trong agent.
-- **M4** — dock + thanh trên đỉnh (theo kết quả M2), tinh chỉnh tầng 3 đầy đủ.
+- **M4a** — thanh trên đỉnh (Veneer Bar, AppBar). Làm **trước M2**: không tranh chỗ với taskbar thật ở đáy,
+  không cần chèn DLL.
+- **M4b** — dock ở đáy, **sau M2**: phải chặn được taskbar thật bật lên ở mép đáy. Kèm tinh chỉnh tầng 3 đầy đủ.
 - **M5** — bộ âm thanh sinh bằng code, bộ icon (kiểu IconPackager), ký số exe (SignPath cho OSS).
 - **M6** — Fences: gom icon desktop vào ô, cuộn, gập.
 - **M7** — Start riêng: launcher GPUI mở bằng phím Win, ẩn nút Start gốc qua engine.
 - **M8** — skin thanh tiêu đề thật (nút ─ □ × riêng) — rủi ro cao, chỉ bật khi user tự chọn, có danh sách loại trừ game.
 
+## Bài học từ Seelen UI (2026-12-21)
+
+Đọc mã nguồn, changelog và issue của https://github.com/eythaann/Seelen-UI (bản 2.8.13), chưa chạy thử.
+Giấy phép AGPL-3, Veneer là MIT: **chỉ học cách làm, không chép code**.
+
+Khác hướng: Seelen thay cả shell bằng WebView2, Veneer chỉnh chính Windows và trả lại được. Không chạy theo phần
+tự xếp cửa sổ, Alt+Tab, desktop ảo.
+
+Cho Veneer Bar:
+- **Taskbar tự ẩn vẫn bật lên** khi rê chuột xuống mép đáy hoặc khi có app đòi chú ý. Seelen phải chèn DLL vào
+  explorer để chặn. Vì vậy dock đáy chờ M2, thanh trên đỉnh làm trước.
+- **Khay hệ thống** của họ cũng dựa vào hook trong explorer: giữ quyết định v1 không khay.
+- **Explorer khởi động lại thì mất chỗ đã chừa**: nghe `TaskbarCreated` rồi đăng ký AppBar lại. `SHAppBarMessage`
+  chờ explorer trả lời, nên gọi trên một luồng riêng, không giữ khoá.
+- **App WinUI 3 (WhatsApp...) làm cửa sổ topmost tụt xuống dưới** (microsoft-ui-xaml#9990): đặt lại topmost khi có
+  cửa sổ lớp `WinUIDesktopWin32WindowClass` được tạo.
+- **Phóng to khác toàn màn hình**: khi thanh tự ẩn không chừa chỗ, cửa sổ phóng to phủ kín màn hình và dễ bị nhầm là
+  toàn màn hình (issue #1993, theo phân tích của người dùng). Cần test riêng cho hai trạng thái này.
+- **Không chạm đường dẫn mạng trên luồng UI**: jump list trỏ tới ổ mạng mất kết nối làm treo cả dock (issue #2121).
+
+Cho hình nền động (M2.5):
+- Hai kiểu sắp lớp desktop: `WorkerW` là cửa sổ ngang hàng, hoặc là con của `Progman`. Phải dò cả hai.
+- Chỉ gửi thông điệp tạo `WorkerW` khi chưa có; gửi lúc đã có thì explorer tạo lại và huỷ cửa sổ con của mình.
+- Không đặt lại hình nền gốc để làm mới màn hình khi đang chạy: có máy bị nháy liên tục.
+
+Khi thử Veneer trên PC, tắt Seelen trước: cả hai cùng đổi chế độ tự ẩn taskbar.
+
 ## Mốc tham chiếu: Stardock Object Desktop
 
-DeskScapes → M2.5 · CursorFX → M1.5 · SoundPackager, IconPackager → M5 · ObjectDock → M4 · Fences → M6 ·
+DeskScapes → M2.5 · CursorFX → M1.5 · SoundPackager, IconPackager → M5 · ObjectDock → M4b · Fences → M6 ·
 Start11 → M7 · WindowBlinds/Curtains → M1.5 (màu/bo/nền qua DWM) + M8 (skin thật) · kho theme WinCustomize → M1.6.
