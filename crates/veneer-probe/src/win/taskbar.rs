@@ -17,10 +17,11 @@ use windows_registry::{CURRENT_USER, Key, Type};
 
 use super::{Out, try_ask};
 
-/// HKCU subtrees that are snapshotted.
+/// HKCU subtrees that are snapshotted. All of `CurrentVersion`, not just `Explorer`: where
+/// Settings keeps the new taskbar edge is unknown, and `CloudStore` (outside `Explorer`) is a
+/// likely place. A run that finds nothing would cost another round trip to the user's PC.
 const ROOTS: &[&str] = &[
-    r"Software\Microsoft\Windows\CurrentVersion\Explorer",
-    r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer",
+    r"Software\Microsoft\Windows\CurrentVersion",
     r"Software\Microsoft\Windows\Shell",
     r"Control Panel\Desktop\WindowMetrics",
 ];

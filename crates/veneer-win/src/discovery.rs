@@ -16,6 +16,8 @@ const NOISY: &[&str] = &[
     "BamThrottling",
     r"Search\RecentApps",
     "MountPoints2",
+    "CapabilityAccessManager",
+    "JumplistData",
 ];
 
 /// `(key path, value name)` -> `(registry type number, raw data)`.
@@ -171,6 +173,12 @@ mod tests {
             r"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3"
         ));
         assert!(!is_noisy(r"Software\x\Search"));
+        assert!(is_noisy(
+            r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore"
+        ));
+        assert!(!is_noisy(
+            r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store"
+        ));
     }
 
     #[test]
