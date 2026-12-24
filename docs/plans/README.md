@@ -47,6 +47,12 @@ con trỏ và âm thanh cũng sinh bằng code. Không dùng hình nền/icon/co
 
 ## Vị trí + kích thước taskbar
 
+> **Cập nhật 2026-12-24:** từ bản cập nhật tháng 9/2026 (KB5124008, build 26100/26200.9445) Windows 11 cho
+> dời taskbar ra cả 4 cạnh và thu nhỏ nó, phát dần theo từng máy. Đoạn dưới viết khi chưa có tính năng này.
+> Chưa biết Windows lưu cài đặt ở đâu: `veneer-probe taskbar` dò trên PC (mốc M1.56). Có kết quả thì cạnh và cỡ
+> taskbar thành **tầng 1** (cài đặt chính thức), giữ Veneer Bar cho thứ Windows không làm được (pill, widget,
+> nổi cách mép). Máy chưa nhận bản cập nhật thì giữ cách cũ: chỉ đáy.
+
 Windows 11 chính thức chỉ cho taskbar nằm đáy, không chỉnh cao (TaskbarSi bị bỏ từ 22H2). Nên làm hai đường:
 
 1. **Taskbar thật** (giữ nguyên chức năng Windows):
@@ -111,8 +117,11 @@ Model (`ShellSpec.bar`): `edge` (bottom/top/left/right), `thickness` px 28–96,
 - **M2.5** — hình nền động (kiểu DeskScapes): shader GPUI vẽ sau icon desktop (cửa sổ con của WorkerW),
   tự dừng khi có app toàn màn hình / chạy pin.
 - **M3** — widget desktop (đồng hồ, lịch, CPU/GPU/RAM, nhạc đang phát) chạy trong agent.
-- **M4a** — thanh trên đỉnh (Veneer Bar, AppBar). Làm **trước M2**: không tranh chỗ với taskbar thật ở đáy,
-  không cần chèn DLL.
+- **M1.56** — `veneer-probe taskbar`: dò nơi Windows lưu cạnh và cỡ taskbar (bản 9/2026), đọc cạnh thật qua
+  `ABM_GETTASKBARPOS`. Sửa câu "chỉ cho đặt ở đáy" trong app. Có kết quả trên PC thì đưa cạnh + cỡ vào tầng 1.
+- **M4a** — thanh trên đỉnh (Veneer Bar, AppBar). Làm **trước M2**: không cần chèn DLL. Taskbar thật đang ở
+  đỉnh (bản Windows mới) thì không bật thanh trên đỉnh, hoặc hỏi người dùng chuyển taskbar về đáy.
+  Trước khi làm thanh: spike khung pill trên GPUI (xem "Chuyển động kiểu pill").
 - **M4b** — dock ở đáy, **sau M2**: phải chặn được taskbar thật bật lên ở mép đáy. Kèm tinh chỉnh tầng 3 đầy đủ.
 - **M5** — bộ âm thanh sinh bằng code, bộ icon (kiểu IconPackager), ký số exe (SignPath cho OSS).
 - **M6** — Fences: gom icon desktop vào ô, cuộn, gập.
@@ -145,6 +154,21 @@ Cho hình nền động (M2.5):
 - Không đặt lại hình nền gốc để làm mới màn hình khi đang chạy: có máy bị nháy liên tục.
 
 Khi thử Veneer trên PC, tắt Seelen trước: cả hai cùng đổi chế độ tự ẩn taskbar.
+
+## Chuyển động kiểu pill (tham khảo video demo Oriel, 2026-12-24)
+
+Một video demo taskbar thay thế (Oriel) cho thấy cảm giác "mượt" đến từ một khung dùng chung, không từ từng
+tính năng. Chỉ học nguyên lý, không chép tên, logo hay bố cục.
+
+- Mọi popup **nở ra từ đúng pill của nó và thu về đúng pill đó**, không hiện ra từ hư không.
+- **Khung đi trước, nội dung theo sau**: khung morph kích thước/vị trí/bo góc ~200 ms, giảm tốc cuối, không nảy
+  (kiểu cubic-bezier(0.2, 0.8, 0.2, 1)). Nội dung trễ 60–100 ms, hiện bằng fade (+ blur nếu GPUI làm được).
+- **Đóng** ngược lại: nội dung mờ đi trước, khung co sau, tổng ~150 ms.
+- **Dãy phần tử** đổi trạng thái lần lượt, cách nhau 50–60 ms. Viền chọn **trượt** sang mục kế, không nhảy.
+- **Số liệu sống tại chỗ** trên pill (CPU, nhạc). Pill được tạm đổi nội dung theo ngữ cảnh rồi trả lại.
+- Phải giữ đủ tần số quét màn hình. Chưa kiểm GPUI có blur nội dung đủ nhanh không: spike trước khi hứa.
+
+Không làm: pill đọc email lấy mã OTP, pill GitHub/lịch, pill mức dùng AI (đã có app riêng bên Mac).
 
 ## Mốc tham chiếu: Stardock Object Desktop
 
