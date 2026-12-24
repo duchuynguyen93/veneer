@@ -113,10 +113,12 @@ Model (`ShellSpec.bar`): `edge` (bottom/top/left/right), `thickness` px 28–96,
 - **M1.6** — kho theme online: repo GitHub public `veneer-themes` + `index.json`, app tải danh sách và nhập,
   góp theme bằng PR. Thay cho kho theme bán tiền.
 - **M2** — spike engine tầng 3: DLL XAML Diagnostics làm taskbar trong suốt + bo góc trên máy thật.
+  Điều kiện an toàn thêm sau khi đọc Lume: xem "Bài học từ Lume".
   Kết quả quyết định dock là taskbar thật được tạo dáng hay cửa sổ GPUI riêng.
 - **M2.5** — hình nền động (kiểu DeskScapes): shader GPUI vẽ sau icon desktop (cửa sổ con của WorkerW),
   tự dừng khi có app toàn màn hình / chạy pin.
 - **M3** — widget desktop (đồng hồ, lịch, CPU/GPU/RAM, nhạc đang phát) chạy trong agent.
+  Sau M3: spike kính thật bằng Windows.Graphics.Capture (xem "Bài học từ Lume").
 - **M1.56** — `veneer-probe taskbar`: dò nơi Windows lưu cạnh và cỡ taskbar (bản 9/2026), đọc cạnh thật qua
   `ABM_GETTASKBARPOS`. Sửa câu "chỉ cho đặt ở đáy" trong app. Có kết quả trên PC thì đưa cạnh + cỡ vào tầng 1.
 - **M4a** — thanh trên đỉnh (Veneer Bar, AppBar). Làm **trước M2**: không cần chèn DLL. Taskbar thật đang ở
@@ -154,6 +156,32 @@ Cho hình nền động (M2.5):
 - Không đặt lại hình nền gốc để làm mới màn hình khi đang chạy: có máy bị nháy liên tục.
 
 Khi thử Veneer trên PC, tắt Seelen trước: cả hai cùng đổi chế độ tự ẩn taskbar.
+
+## Bài học từ Lume (2026-12-24)
+
+Đọc mã nguồn và issue của https://github.com/HLoongDev/Lumedesktop (bản 1.1.7, app làm đẹp desktop của Trung
+Quốc, 85–225 nghìn lượt tải mỗi bản). AGPL-3, phần taskbar sửa từ TranslucentTB (GPL): **chỉ học, không chép**.
+
+Cho M2 (engine chèn vào explorer), thêm vào điều kiện bắt buộc:
+- **Không nạp engine ngay lúc đăng nhập.** Lume nạp taskbar trong suốt khi shell chưa sẵn sàng thì explorer chết
+  hai lần liền, màn hình đen sau mỗi lần khởi động lại, lặp lại được cả khi cài sạch (issue #182, #186). Chờ
+  `Progman` + `Shell_TrayWnd` có mặt và explorer ổn định vài giây rồi mới nạp.
+- **Crash thì trả lại mọi thứ đã đổi, không chỉ tắt engine.** Sau vụ trên, Lume để lại tự ẩn taskbar đang bật
+  trong khi ghi nhận bản gốc là tắt. Lần mở sau mà thấy cờ "armed" của lần trước còn đó, hoặc bộ đếm crash đã
+  kích, thì tắt engine và trả tự ẩn (cùng mọi giá trị engine đụng tới) theo snapshot.
+- **Dò kiến trúc của chính `explorer.exe`** (`IsWow64Process2` hoặc đọc PE), không dùng `GetNativeSystemInfo`:
+  từ tiến trình x64 chạy giả lập trên máy ARM64, hàm này báo AMD64, Lume chọn sai DLL và không bao giờ gắn được
+  (issue #196). Veneer có bản ARM64 riêng, nhưng DLL nạp vào explorer vẫn phải đúng kiến trúc explorer.
+
+Kính thật cho widget / Veneer Bar (spike sau M3, không hứa trước):
+- Lume làm "liquid glass" thật bằng cách chụp liên tục các cửa sổ phía sau bằng Windows.Graphics.Capture
+  (xin quyền chụp không viền vàng, `GraphicsCaptureAccess` kiểu Borderless, nên chỉ chạy từ 25H2), cho qua
+  shader D3D11 rồi ghép bằng DirectComposition.
+- Cái giá: khoảng 11% một nhân CPU lúc rảnh và 330 MB RAM cả cụm tiến trình (issue #180, có phần do WebView2).
+- Với Veneer: phải thử xem có đưa texture chụp được vào GPUI không, đo CPU khi rảnh, và có đường lùi là nền
+  mờ tĩnh lấy từ hình nền khi máy không hỗ trợ hoặc chạy pin.
+
+Không làm: hiệu ứng thu nhỏ cửa sổ kiểu macOS (phải móc vào tiến trình app khác, cùng lý do bỏ M8).
 
 ## Chuyển động kiểu pill (tham khảo video demo Oriel, 2026-12-24)
 
