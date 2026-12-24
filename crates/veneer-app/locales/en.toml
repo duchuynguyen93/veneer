@@ -8,7 +8,7 @@
 "ui.reset_preset" = "Reset this preset"
 "ui.restart_explorer" = "Restart Explorer"
 "ui.note_engine" = "Corner radius, shadow, blur and glow will shape the dock and widgets when they arrive."
-"ui.note_taskbar" = "Windows 11 keeps its taskbar at the bottom of the screen. Other edges will come with Veneer Bar."
+"ui.note_taskbar" = "Newer Windows 11 updates let you move the taskbar to another edge in Windows Settings. Veneer can't change the edge yet; this is being tested."
 "ui.section_taskbar" = "Taskbar"
 "ui.section_accent" = "Accent colour"
 "ui.language" = "Language"
@@ -99,7 +99,7 @@
 "ui.lang_tip" = "Language / Ngôn ngữ"
 "ui.sheet.summary" = "{ok} applied · {skipped} skipped · {failed} failed"
 "ui.applied_short" = "Applied"
-"ui.edge_hint" = "Windows 11 only allows the taskbar at the bottom."
+"ui.edge_hint" = "Veneer can't change the taskbar edge yet."
 
 "opt.icon_label" = "Icon + label"
 "reason.locked" = "kept as you set it (Keep mine)"

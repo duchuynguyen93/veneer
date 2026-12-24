@@ -42,6 +42,11 @@ jobs:
           retention-days: 7
       - run: cargo run -p veneer-probe --release -- dwm
         continue-on-error: true
+      # Stdin is empty, so this prints the current state, takes the registry snapshot and
+      # ends at the first prompt.
+      - run: cargo run -p veneer-probe --release -- taskbar < NUL
+        shell: cmd
+        timeout-minutes: 10
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -72,6 +77,9 @@ jobs:
       - run: cargo run -p veneer-probe --release --target aarch64-pc-windows-msvc
       - run: cargo run -p veneer-probe --release --target aarch64-pc-windows-msvc -- dwm
         continue-on-error: true
+      - run: cargo run -p veneer-probe --release --target aarch64-pc-windows-msvc -- taskbar < NUL
+        shell: cmd
+        timeout-minutes: 10
       - uses: actions/upload-artifact@v4
         if: always()
         with:

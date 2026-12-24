@@ -8,6 +8,7 @@
 //! veneer-probe diff   change something in Windows Settings, see which values moved
 //! veneer-probe live   flip a few taskbar settings and ask whether the change shows
 //! veneer-probe dwm    set DWM window attributes on another process's window, record HRESULTs
+//! veneer-probe taskbar  where the taskbar is now; then move it in Settings, see what changed
 //! ```
 //! Every run also writes `veneer-probe-<yyyyMMdd-HHmmss>.txt` to the current folder.
 
