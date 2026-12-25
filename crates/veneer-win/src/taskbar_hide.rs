@@ -40,6 +40,9 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// call returns and shows the taskbar again (seen on the CI runners after about 20 ms).
 const EXPLORER_REACTS: Duration = Duration::from_millis(500);
 
+/// How long [`restore`] keeps showing the taskbar, in case a hide sent earlier arrives late.
+const LATE_HIDE: Duration = Duration::from_millis(300);
+
 fn lock() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -275,6 +278,20 @@ pub fn restore() -> bool {
         }
     }
     set_state(first, state);
+    // A `ShowWindowAsync(SW_HIDE)` sent just before can still land after the show above and
+    // leave the taskbar hidden with no note. Keep showing for a moment.
+    let start = Instant::now();
+    while start.elapsed() < LATE_HIDE {
+        sleep(Duration::from_millis(50));
+        for &bar in &bars {
+            if !is_visible(bar) {
+                // SAFETY: plain FFI call; SW_SHOWNA shows without taking focus.
+                unsafe {
+                    let _ = ShowWindow(bar, SW_SHOWNA);
+                }
+            }
+        }
+    }
     true
 }
 

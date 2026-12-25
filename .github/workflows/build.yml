@@ -67,6 +67,12 @@ jobs:
       - name: Taskbar hide self-test
         run: target\release\veneer-probe.exe hide-selftest
         timeout-minutes: 5
+      # The interactive mode with no input: starts the hook thread, ends at the first question
+      # and gives the taskbar back.
+      - name: Taskbar hide, interactive mode without input
+        shell: cmd
+        run: target\release\veneer-probe.exe hide < NUL
+        timeout-minutes: 5
       - name: Taskbar guard survives a tree kill
         shell: pwsh
         timeout-minutes: 5
@@ -129,6 +135,12 @@ jobs:
       # holds it hidden and see the guard give it back.
       - name: Taskbar hide self-test
         run: target\aarch64-pc-windows-msvc\release\veneer-probe.exe hide-selftest
+        timeout-minutes: 5
+      # The interactive mode with no input: starts the hook thread, ends at the first question
+      # and gives the taskbar back.
+      - name: Taskbar hide, interactive mode without input
+        shell: cmd
+        run: target\aarch64-pc-windows-msvc\release\veneer-probe.exe hide < NUL
         timeout-minutes: 5
       - name: Taskbar guard survives a tree kill
         shell: pwsh
