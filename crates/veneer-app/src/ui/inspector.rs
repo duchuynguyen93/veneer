@@ -835,10 +835,12 @@ impl VeneerApp {
                         .items_center()
                         .gap(px(16.))
                         .pb(px(8.))
-                        .child(self.edge_picker(accent, cx))
+                        // The picker keeps its size; a long hint wraps instead of squeezing it.
+                        .child(div().flex_none().child(self.edge_picker(accent, cx)))
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(6.))

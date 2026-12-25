@@ -8,7 +8,7 @@
 "ui.reset_preset" = "Đặt lại kiểu này"
 "ui.restart_explorer" = "Khởi động lại Explorer"
 "ui.note_engine" = "Độ bo góc, đổ bóng, độ mờ và phát sáng sẽ áp dụng cho dock và widget khi chúng ra mắt."
-"ui.note_taskbar" = "Windows 11 chỉ cho taskbar nằm dưới đáy màn hình. Các cạnh khác sẽ có cùng Veneer Bar."
+"ui.note_taskbar" = "Bản Windows 11 mới cho dời taskbar sang cạnh khác trong Cài đặt Windows. Veneer chưa đổi được cạnh taskbar, tính năng này đang được thử."
 "ui.section_taskbar" = "Vị trí taskbar"
 "ui.section_accent" = "Màu nhấn"
 "ui.language" = "Ngôn ngữ"
@@ -99,7 +99,7 @@
 "ui.lang_tip" = "Language / Ngôn ngữ"
 "ui.sheet.summary" = "{ok} đã áp dụng · {skipped} bỏ qua · {failed} lỗi"
 "ui.applied_short" = "Đã áp dụng"
-"ui.edge_hint" = "Windows 11 chỉ cho đặt taskbar ở dưới đáy."
+"ui.edge_hint" = "Veneer chưa đổi được cạnh taskbar."
 
 "opt.icon_label" = "Biểu tượng + nhãn"
 "reason.locked" = "giữ nguyên theo bạn đã đặt (Giữ nguyên của tôi)"

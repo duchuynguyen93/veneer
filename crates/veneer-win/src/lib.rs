@@ -9,6 +9,7 @@ pub mod apply_lock;
 pub mod backend;
 #[cfg(windows)]
 pub mod diag;
+pub mod discovery;
 #[cfg(all(windows, feature = "testing"))]
 pub mod host_window;
 #[cfg(windows)]

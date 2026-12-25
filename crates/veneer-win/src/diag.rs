@@ -12,10 +12,12 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Shell::{ABM_GETTASKBARPOS, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage};
 use windows::core::BOOL;
 use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE, Type};
 
 use crate::backend::{ALL_KEYS, WinBackend};
+use crate::discovery::{edge_name, hex};
 use crate::reg::{self, describe};
 use crate::shell;
 use crate::wallpaper::Desktop;
@@ -131,14 +133,6 @@ pub const WATCHED: &[Watched] = &[
     },
 ];
 
-fn hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .map(|b| format!("{b:02X}"))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// `REG_DWORD 0x00000001 (1)`, `REG_SZ "text"`, `REG_BINARY 0A 84 ...`.
 fn show(v: &windows_registry::Value) -> String {
     match v.ty() {
@@ -228,6 +222,30 @@ fn shell_state() -> BTreeMap<String, String> {
     out
 }
 
+/// One line: which edge the shell says the taskbar is on, its rect and whether it auto-hides.
+pub fn taskbar_position() -> String {
+    let autohide = shell::appbar_state() & ABS_AUTOHIDE != 0;
+    let mut abd = APPBARDATA {
+        cbSize: size_of::<APPBARDATA>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `abd` is a live APPBARDATA with `cbSize` set.
+    if unsafe { SHAppBarMessage(ABM_GETTASKBARPOS, &mut abd) } == 0 {
+        return format!("ABM_GETTASKBARPOS failed (returned 0); autohide: {autohide}");
+    }
+    let r = abd.rc;
+    format!(
+        "ABM_GETTASKBARPOS: edge {}, rect left={} top={} right={} bottom={} ({}x{}); autohide: {autohide}",
+        edge_name(abd.uEdge),
+        r.left,
+        r.top,
+        r.right,
+        r.bottom,
+        r.right - r.left,
+        r.bottom - r.top
+    )
+}
+
 /// Everything `veneer-probe diff` compares: every value of every watched key (the default
 /// report's name filters would hide exactly the unknown values diff is there to find).
 pub fn dump_all() -> BTreeMap<String, String> {
@@ -266,7 +284,8 @@ pub fn timestamp() -> String {
     )
 }
 
-fn nt(name: &str) -> String {
+/// A value of `HKLM\...\Windows NT\CurrentVersion` as text.
+pub fn nt(name: &str) -> String {
     match reg::read_hklm(reg::NT_VERSION, name) {
         Captured::Value(SettingValue::Str(s)) => s,
         Captured::Value(SettingValue::Dword(n)) => n.to_string(),
@@ -275,10 +294,13 @@ fn nt(name: &str) -> String {
     }
 }
 
-struct Screen {
-    device: String,
-    rect: RECT,
-    dpi: Option<(u32, u32)>,
+/// One monitor, as `screens` sees it.
+pub struct Screen {
+    pub device: String,
+    pub rect: RECT,
+    /// `rect` minus what appbars such as the taskbar reserve.
+    pub work: RECT,
+    pub dpi: Option<(u32, u32)>,
 }
 
 unsafe extern "system" fn collect(h: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
@@ -299,13 +321,14 @@ unsafe extern "system" fn collect(h: HMONITOR, _: HDC, _: *mut RECT, data: LPARA
         list.push(Screen {
             device: String::from_utf16_lossy(&info.szDevice[..end]),
             rect: info.monitorInfo.rcMonitor,
+            work: info.monitorInfo.rcWork,
             dpi,
         });
     }
     BOOL(1)
 }
 
-fn screens() -> Vec<Screen> {
+pub fn screens() -> Vec<Screen> {
     let mut list: Vec<Screen> = Vec::new();
     // SAFETY: the callback only runs during this call and `list` outlives it.
     unsafe {
@@ -349,6 +372,7 @@ pub fn report() -> String {
     for (k, v) in shell_state() {
         let _ = writeln!(out, "{k} = {v}");
     }
+    let _ = writeln!(out, "{}", taskbar_position());
 
     let mut backend = WinBackend::new();
     let caps = backend.capabilities();

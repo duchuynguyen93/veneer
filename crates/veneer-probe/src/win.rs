@@ -1,6 +1,7 @@
 //! The Windows-only part of the probe.
 
 mod dwm;
+mod taskbar;
 
 use std::fs::File;
 use std::io::{self, BufRead, Write};
@@ -44,6 +45,28 @@ fn read_line() -> String {
     s.trim().to_string()
 }
 
+/// Like [`ask`], but `None` when stdin has ended (closed, or not a console) or cannot be read,
+/// which `ask` cannot tell from a plain Enter.
+fn try_ask(out: &mut Out, question: &str) -> Option<String> {
+    print!("{question} ");
+    let _ = io::stdout().flush();
+    let mut s = String::new();
+    let read = io::stdin().lock().read_line(&mut s);
+    let answer = match read {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(s.trim().to_string()),
+    };
+    if answer.is_none() {
+        println!();
+    }
+    let _ = writeln!(
+        out.file,
+        "{question} {}",
+        answer.as_deref().unwrap_or("(no input)")
+    );
+    answer
+}
+
 fn ask(out: &mut Out, question: &str) -> String {
     print!("{question} ");
     let _ = io::stdout().flush();
@@ -75,9 +98,10 @@ pub fn run() {
         Some("diff") => diff(&mut out),
         Some("live") => live(&mut out),
         Some("dwm") => dwm::run(&mut out),
+        Some("taskbar") => taskbar::run(&mut out),
         Some(other) => {
             out.line(&format!(
-                "unknown mode {other:?}; use: veneer-probe [diff|live|dwm]"
+                "unknown mode {other:?}; use: veneer-probe [diff|live|dwm|taskbar]"
             ));
             std::process::exit(2);
         }
