@@ -1,6 +1,7 @@
 //! The Windows-only part of the probe.
 
 mod dwm;
+mod hide;
 mod taskbar;
 
 use std::fs::File;
@@ -81,10 +82,19 @@ fn yes(answer: &str) -> bool {
 
 pub fn run() {
     set_dpi_awareness();
-    // The child of `dwm`: no report file, stdout carries the handshake.
-    if std::env::args().nth(1).as_deref() == Some("host-window") {
-        dwm::host_window();
-        return;
+    // The child of `dwm`: no report file, stdout carries the handshake. The guard of `hide`:
+    // no report file and no output at all.
+    match std::env::args().nth(1).as_deref() {
+        Some("host-window") => {
+            dwm::host_window();
+            return;
+        }
+        Some("guard-launch") => hide::guard_launch(std::env::args().nth(2)),
+        Some("guard") => {
+            hide::guard(std::env::args().nth(2));
+            return;
+        }
+        _ => {}
     }
     let mut out = match Out::new() {
         Ok(o) => o,
@@ -93,20 +103,30 @@ pub fn run() {
             std::process::exit(1);
         }
     };
+    let mut ok = true;
     match std::env::args().nth(1).as_deref() {
         None => report(&mut out),
         Some("diff") => diff(&mut out),
         Some("live") => live(&mut out),
         Some("dwm") => dwm::run(&mut out),
         Some("taskbar") => taskbar::run(&mut out),
+        Some("hide") => ok = hide::run(&mut out),
+        Some("restore") => ok = hide::restore(&mut out),
+        Some("hide-selftest") => ok = hide::selftest(&mut out),
+        Some("hide-hold") => ok = hide::hold(&mut out),
+        Some("hide-check") => ok = hide::check(&mut out, std::env::args().nth(2)),
+        Some("hide-check-hidden") => ok = hide::check_hidden(&mut out),
         Some(other) => {
             out.line(&format!(
-                "unknown mode {other:?}; use: veneer-probe [diff|live|dwm|taskbar]"
+                "unknown mode {other:?}; use: veneer-probe [diff|live|dwm|taskbar|hide|restore]"
             ));
             std::process::exit(2);
         }
     }
     out.footer();
+    if !ok {
+        std::process::exit(1);
+    }
 }
 
 fn report(out: &mut Out) {
