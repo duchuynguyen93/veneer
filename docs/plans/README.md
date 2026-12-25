@@ -125,6 +125,10 @@ Model (`ShellSpec.bar`): `edge` (bottom/top/left/right), `thickness` px 28–96,
 - **M1.57** — spike giấu taskbar không chèn DLL theo cách của Smooth (xem "Bài học từ Smooth"), trong
   `veneer-probe`: ghi trạng thái, ẩn, tự ẩn lại khi taskbar hiện ra, process canh gác trả lại. User thử trên PC:
   rê chuột xuống mép, app đòi chú ý, khởi động lại explorer, kill app, kill cả cây process.
+  Code xong 2026-12-25 (`veneer-probe hide`, `restore`; module `veneer-win::taskbar_hide`). CI x64 + ARM đạt:
+  ẩn được và giữ ẩn, trả đúng trạng thái gốc, kill `taskkill /F /T` thì process canh gác trả lại sau 25–200 ms.
+  Phát hiện: Explorer tự hiện taskbar lại ~30–50 ms sau khi bật tự ẩn, nên phải ẩn lặp trong 500 ms đầu.
+  Chờ PC: chuột ở mép, app nhấp nháy, Win+T, nhiều màn hình, đóng console bằng X.
 - **M4a** — thanh trên đỉnh (Veneer Bar, AppBar). Làm **trước M2**: không cần chèn DLL. Taskbar thật đang ở
   đỉnh (bản Windows mới) thì không bật thanh trên đỉnh, hoặc hỏi người dùng chuyển taskbar về đáy.
   Trước khi làm thanh: spike khung pill trên GPUI (xem "Chuyển động kiểu pill").
