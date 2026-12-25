@@ -10,6 +10,7 @@ pub mod backend;
 #[cfg(windows)]
 pub mod diag;
 pub mod discovery;
+pub mod hide_plan;
 #[cfg(all(windows, feature = "testing"))]
 pub mod host_window;
 #[cfg(windows)]
@@ -17,6 +18,8 @@ pub mod reg;
 #[cfg(windows)]
 pub mod shell;
 pub mod single_instance;
+#[cfg(windows)]
+pub mod taskbar_hide;
 #[cfg(windows)]
 pub mod wallpaper;
 #[cfg(windows)]
