@@ -118,13 +118,18 @@ Model (`ShellSpec.bar`): `edge` (bottom/top/left/right), `thickness` px 28–96,
 - **M2.5** — hình nền động (kiểu DeskScapes): shader GPUI vẽ sau icon desktop (cửa sổ con của WorkerW),
   tự dừng khi có app toàn màn hình / chạy pin.
 - **M3** — widget desktop (đồng hồ, lịch, CPU/GPU/RAM, nhạc đang phát) chạy trong agent.
-  Sau M3: spike kính thật bằng Windows.Graphics.Capture (xem "Bài học từ Lume").
+  Sau M3: spike kính thật, so `CreateHostBackdropBrush` (xem "Bài học từ Smooth") với Windows.Graphics.Capture
+  (xem "Bài học từ Lume").
 - **M1.56** — `veneer-probe taskbar`: dò nơi Windows lưu cạnh và cỡ taskbar (bản 9/2026), đọc cạnh thật qua
   `ABM_GETTASKBARPOS`. Sửa câu "chỉ cho đặt ở đáy" trong app. Có kết quả trên PC thì đưa cạnh + cỡ vào tầng 1.
+- **M1.57** — spike giấu taskbar không chèn DLL theo cách của Smooth (xem "Bài học từ Smooth"), trong
+  `veneer-probe`: ghi trạng thái, ẩn, tự ẩn lại khi taskbar hiện ra, process canh gác trả lại. User thử trên PC:
+  rê chuột xuống mép, app đòi chú ý, khởi động lại explorer, kill app, kill cả cây process.
 - **M4a** — thanh trên đỉnh (Veneer Bar, AppBar). Làm **trước M2**: không cần chèn DLL. Taskbar thật đang ở
   đỉnh (bản Windows mới) thì không bật thanh trên đỉnh, hoặc hỏi người dùng chuyển taskbar về đáy.
   Trước khi làm thanh: spike khung pill trên GPUI (xem "Chuyển động kiểu pill").
 - **M4b** — dock ở đáy, **sau M2**: phải chặn được taskbar thật bật lên ở mép đáy. Kèm tinh chỉnh tầng 3 đầy đủ.
+  Nếu spike M1.57 đạt trên PC thì không cần chờ M2 (Smooth giấu được mà không chèn DLL).
 - **M5** — bộ âm thanh sinh bằng code, bộ icon (kiểu IconPackager), ký số exe (SignPath cho OSS).
 - **M6** — Fences: gom icon desktop vào ô, cuộn, gập.
 - **M7** — Start riêng: launcher GPUI mở bằng phím Win, ẩn nút Start gốc qua engine.
@@ -182,6 +187,55 @@ Kính thật cho widget / Veneer Bar (spike sau M3, không hứa trước):
   mờ tĩnh lấy từ hình nền khi máy không hỗ trợ hoặc chạy pin.
 
 Không làm: hiệu ứng thu nhỏ cửa sổ kiểu macOS (phải móc vào tiến trình app khác, cùng lý do bỏ M8).
+
+## Bài học từ Smooth (2026-12-25)
+
+Đọc mã nguồn, `docs/DESIGN.md` và issue của https://github.com/fursonek/smooth (bản 0.4, Rust, thay taskbar +
+Start + Alt+Tab bằng thanh kính có pill ở giữa), chưa chạy thử. Chương trình là GPL-3: **chỉ học, không chép**.
+Riêng crate `motion`, `shapes`, `compose` là MIT/Apache-2.0: chép vào Veneer được nếu giữ ghi chú bản quyền.
+Lưu ý: repo mới một ngày, tác giả chỉ chạy trên một bản Windows (26300), x64; đã có lỗi cửa sổ admin, app ghim
+không mở, icon khay mất.
+
+Giấu taskbar không chèn DLL (đi ngược kết luận từ Seelen, phải spike M1.57 trên PC mới tin):
+- Ghi trạng thái `ABM_GETSTATE` ra file **trước** khi đụng. File còn thì còn việc phải trả lại.
+- Bật tự ẩn (`ABM_SETSTATE`), rồi `ShowWindowAsync(SW_HIDE)` mọi `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` của
+  explorer (lọc theo process, vì app có thể có cửa sổ cùng tên lớp). Dùng bản Async: explorer treo thì app không treo.
+- Nghe `EVENT_OBJECT_SHOW` bằng `SetWinEventHook(... WINEVENT_OUTOFCONTEXT)` (chạy trong process mình, không chèn
+  gì): taskbar hiện lại thì ẩn ngay, ẩn thêm lần nữa sau 300 ms. `TaskbarCreated` thì làm lại từ đầu.
+- Chừa chỗ bằng `ABM_NEW` + `ABM_SETPOS`, không gọi `ABM_QUERYPOS`. Thanh tự ẩn thì không chừa.
+
+Process canh gác (áp dụng cho Veneer Bar và M2):
+- Process thứ hai rất nhỏ chờ process chính kết thúc rồi trả taskbar. Nó được mở qua một process trung gian thoát
+  ngay, nên "End process tree" không với tới. Explorer đang sập thì thử lại trong 10 phút.
+- Crash (panic hoặc mã lỗi NTSTATUS) mà app đã chạy hơn 1 phút thì mở lại app; dưới 1 phút thì thôi, tránh vòng lặp.
+- Trả xong mà taskbar tự ẩn bị kẹt ở trạng thái hiện: bật tắt tự ẩn một lần cho nó thu vào.
+- Lệnh `--restore` cho người dùng khi mọi thứ hỏng.
+
+Khay hệ thống không chèn explorer: tạo cửa sổ cùng lớp `Shell_TrayWnd` đứng trước của explorer, đọc từng yêu cầu
+rồi chuyển nguyên cho explorer, nên tắt app là explorer có lại ngay. Định dạng lấy từ ghi chú ManagedShell
+(Apache-2.0). Vẫn hụt vài app (Proton VPN). Veneer Bar v1 vẫn không khay; ghi lại để mở sau.
+
+Kính: `CreateHostBackdropBrush` của compositor Windows làm mờ trực tiếp những gì sau cửa sổ, cộng tăng độ bão hoà
+(1.55 tối, 1.35 sáng) vì blur làm nhạt màu. Ba kiểu: kính sống, hình nền mờ vẽ một lần (rẻ nhất), màu đặc khi
+Windows tắt trong suốt. Rẻ hơn hẳn cách chụp màn hình của Lume. Phải thử xem GPUI có lớp composition kiểu này không.
+
+Chuyển động và bố cục (cho spike pill trước M4a):
+- Lò xo ngắt giữa chừng được: giữ mô hình chính xác của từng lò xo, lò xo mới bắt đầu từ vị trí và vận tốc lúc bị
+  ngắt. `Period` của animation lò xo Windows là 1/ω, không phải một chu kỳ (họ đo, tài liệu sai).
+- Mỗi màn hình một cặp cửa sổ phủ kín: cửa sổ vẽ cho click xuyên qua, cửa sổ nhận chuột cắt vùng theo hình đảo.
+  Pill phình thành bảng mà không đổi kích thước cửa sổ nào.
+- Ẩn thanh: toàn màn hình thì nhường hẳn mép; khi ẩn giữ dải 2 px ở mép, chạm thì thanh ra từ chỗ con trỏ, rời xa
+  80 đơn vị thì thu vào; không còn gì hiện thì ẩn cả cửa sổ để video/game được vẽ thẳng.
+- Windows tắt animation thì giá trị nhảy thẳng, chỉ giữ fade ngắn.
+
+Ngân sách để so cho Veneer Bar (họ đo trên máy mạnh): 25 MB RAM một màn 1080p, 0,4–0,9% một nhân khi rảnh, 120–150
+ms tới lúc thấy thanh. GPUI sẽ nặng hơn: đặt ngân sách riêng và đo.
+- Lấy icon thẳng từ file. `IShellItemImageFactory` giữ icon 256×256 trong cache tới hết đời process (48 MB với
+  ~230 app).
+- Họ vẽ bằng WARP vì driver card đồ hoạ thật đẩy bộ nhớ từ 31 lên 110 MB.
+
+Về sản phẩm: Smooth gần như là Veneer Bar đã thành hình. Veneer giữ thế mạnh đổi theme một nút và trả lại an toàn;
+Veneer Bar đi hẹp và chắc, không đua tính năng. Không học: pill mức dùng AI, danh sách clipboard, đọc database T3 Code.
 
 ## Chuyển động kiểu pill (tham khảo video demo Oriel, 2026-12-24)
 
