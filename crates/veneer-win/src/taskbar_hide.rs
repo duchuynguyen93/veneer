@@ -9,6 +9,8 @@ use std::io;
 use std::mem::size_of;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -33,6 +35,10 @@ use crate::shell;
 /// Keeps a `cover` on one thread from landing after a `restore` on another, which would leave
 /// the taskbar hidden with no note.
 static LOCK: Mutex<()> = Mutex::new(());
+
+/// How long [`hide`] keeps hiding. Explorer reacts to the auto-hide change a moment after the
+/// call returns and shows the taskbar again (seen on the CI runners after about 20 ms).
+const EXPLORER_REACTS: Duration = Duration::from_millis(500);
 
 fn lock() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(PoisonError::into_inner)
@@ -178,7 +184,8 @@ fn set_state(bar: HWND, state: u32) {
     unsafe { SHAppBarMessage(ABM_SETSTATE, &mut abd) };
 }
 
-/// Writes the note (if there is none yet), turns auto-hide on and hides the taskbars.
+/// Writes the note (if there is none yet), turns auto-hide on and hides the taskbars. Takes
+/// half a second, to outlast Explorer's own reaction.
 pub fn hide() -> io::Result<()> {
     let _guard = lock();
     let bars = explorer_bars();
@@ -195,7 +202,11 @@ pub fn hide() -> io::Result<()> {
         std::fs::rename(&tmp, &note)?;
     }
     set_state(first, AUTOHIDE);
-    cover_locked();
+    let start = Instant::now();
+    while start.elapsed() < EXPLORER_REACTS {
+        cover_locked();
+        sleep(Duration::from_millis(20));
+    }
     Ok(())
 }
 

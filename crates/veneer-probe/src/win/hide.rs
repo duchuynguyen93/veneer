@@ -641,24 +641,6 @@ pub fn restore(out: &mut Out) -> bool {
 
 // ---- Self-tests for CI -------------------------------------------------------------------
 
-fn timeline(out: &mut Out, label: &str) {
-    let start = Instant::now();
-    let mut last = None;
-    let mut changes = Vec::new();
-    while start.elapsed() < Duration::from_millis(1500) {
-        let now: Vec<bool> = taskbar_hide::explorer_bars()
-            .into_iter()
-            .map(taskbar_hide::is_visible)
-            .collect();
-        if last.as_ref() != Some(&now) {
-            changes.push(format!("{}ms {now:?}", start.elapsed().as_millis()));
-            last = Some(now);
-        }
-        sleep(Duration::from_millis(2));
-    }
-    out.line(&format!("visible {label}: {}", changes.join(", ")));
-}
-
 /// `hide` then `restore` in one process.
 pub fn selftest(out: &mut Out) -> bool {
     if no_taskbar(out) {
@@ -676,38 +658,23 @@ pub fn selftest(out: &mut Out) -> bool {
         taskbar_hide::restore();
         return false;
     }
-    // TEMPORARY diagnosis.
-    timeline(out, "after hide()");
-    let asked = taskbar_hide::cover();
-    out.line(&format!("cover() again asked {asked}"));
-    timeline(out, "after second cover()");
-    for bar in taskbar_hide::explorer_bars() {
-        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
-        unsafe {
-            windows::Win32::Foundation::SetLastError(Default::default());
-            let was = ShowWindow(bar, SW_HIDE);
-            let err = windows::Win32::Foundation::GetLastError();
-            out.line(&format!(
-                "sync ShowWindow(SW_HIDE): was visible {}, last error {}",
-                was.as_bool(),
-                err.0
-            ));
-        }
-    }
-    timeline(out, "after sync ShowWindow");
     let hidden = wait_for(limit, || {
         taskbar_hide::is_hidden_now() && shell::appbar_state() & AUTOHIDE != 0
     });
     out.line(&format!("hidden: {}", taskbar_hide::describe()));
+    // Nothing watches the taskbar here, so it has to stay hidden by itself.
+    sleep(Duration::from_secs(1));
+    let stayed = taskbar_hide::is_hidden_now();
+    out.line(&format!("one second later: {}", taskbar_hide::describe()));
     let restored = taskbar_hide::restore();
     let back = wait_for(limit, || {
         taskbar_hide::is_shown_now() && shell::appbar_state() == original
     });
     out.line(&format!("restored: {}", taskbar_hide::describe()));
     let note_gone = !taskbar_hide::note_exists();
-    let ok = hidden && restored && back && note_gone;
+    let ok = hidden && stayed && restored && back && note_gone;
     out.line(&format!(
-        "hide-selftest: {} (original state {original}; hidden {hidden}, restore returned {restored}, visible and original state {back}, note gone {note_gone})",
+        "hide-selftest: {} (original state {original}; hidden {hidden}, stayed hidden {stayed}, restore returned {restored}, visible and original state {back}, note gone {note_gone})",
         if ok { "PASS" } else { "FAIL" }
     ));
     ok
